@@ -51,6 +51,16 @@ window.__ModuleLoader__.load({
 .rcx-modal { width:min(620px,100%); max-height:calc(100vh - 80px); }
 .rcx-modal-content { overflow-y:auto; min-height:0; }
 .rcx-cat-owner { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
+.rcx-search { flex:1; min-width:180px; }
+.rcx-history-list { display:flex; flex-direction:column; gap:8px; }
+.rcx-history-item { display:flex; flex-direction:column; gap:6px; padding:10px 12px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-md); }
+.rcx-history-title { margin:0; font-size:13px; line-height:20px; }
+.rcx-history-meta { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
+.rcx-diff { margin:6px 0 0; padding:10px 12px; max-height:240px; overflow:auto; border-radius:var(--dsw-radius-sm); background:var(--dsw-alias-bg-layer-2); font:inherit; font-size:12px; line-height:20px; white-space:pre-wrap; overflow-wrap:anywhere; }
+.rcx-diff-del { color:var(--dsw-alias-state-error-primary); }
+.rcx-diff-add { color:var(--dsw-alias-state-success-primary); }
+.rcx-budget-over { color:var(--dsw-alias-state-warn-label); }
+.rcx-actions { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
 @media (max-width: 640px) {
   .rcx-toolbar { align-items:flex-start; }
   .rcx-modal { width:100%; }
@@ -72,7 +82,12 @@ window.__ModuleLoader__.load({
       }
       let payload = null
       try { payload = await response.json() } catch { /* 非 JSON 错误响应 */ }
-      if (!response.ok) throw new Error(payload && payload.error ? payload.error : "请求失败（" + response.status + "）")
+      if (!response.ok) {
+        const error = new Error(payload && payload.error ? payload.error : "请求失败（" + response.status + "）")
+        error.status = response.status
+        error.payload = payload
+        throw error
+      }
       if (!payload || !payload.document) throw new Error("服务器返回格式异常")
       return payload
     }
@@ -82,7 +97,40 @@ window.__ModuleLoader__.load({
         || String(a.title).localeCompare(String(b.title), "zh-Hans-CN"))
     }
 
-    function RuleEditorDialog({ dialog, categories, busy, error, onClose, onSubmit }) {
+    function formatTime(value) {
+      const date = new Date(value)
+      return Number.isNaN(date.getTime()) ? String(value ?? "") : date.toLocaleString("zh-CN", { hour12: false })
+    }
+
+    function previewDiff(before, after) {
+      const beforeLines = String(before ?? "").replaceAll("\r\n", "\n").split("\n")
+      const afterLines = String(after ?? "").replaceAll("\r\n", "\n").split("\n")
+      let start = 0
+      while (start < beforeLines.length && start < afterLines.length && beforeLines[start] === afterLines[start]) start += 1
+      let endBefore = beforeLines.length - 1
+      let endAfter = afterLines.length - 1
+      while (endBefore >= start && endAfter >= start && beforeLines[endBefore] === afterLines[endAfter]) {
+        endBefore -= 1
+        endAfter -= 1
+      }
+      return { removed: beforeLines.slice(start, endBefore + 1), added: afterLines.slice(start, endAfter + 1) }
+    }
+
+    function renderPreview(before, after) {
+      const diff = previewDiff(before, after)
+      if (diff.removed.length === 0 && diff.added.length === 0) return null
+      return h("details", { className: "rcx-diff-details" },
+        h("summary", { className: "rcx-help" }, "查看正文变更预览（+" + diff.added.length + " −" + diff.removed.length + " 行）"),
+        h("pre", { className: "rcx-diff" },
+          diff.removed.map((line, index) => h("div", { key: "del-" + index, className: "rcx-diff-del" }, "− " + line)),
+          diff.added.map((line, index) => h("div", { key: "add-" + index, className: "rcx-diff-add" }, "+ " + line)),
+        ),
+      )
+    }
+
+    const L0_BUDGET = 12000
+
+    function RuleEditorDialog({ dialog, categories, l0Chars, busy, error, onClose, onSubmit }) {
       const editing = dialog.mode === "edit"
       const rule = dialog.rule
       const [title, setTitle] = useState(editing ? rule.title : "")
@@ -90,6 +138,10 @@ window.__ModuleLoader__.load({
       const [localError, setLocalError] = useState("")
       const category = categories.find(cat => cat.id === dialog.categoryId)
       const levelName = dialog.level === "L0" ? "L0 规则底座" : "L1 任务分类规则"
+      const beforeChars = editing && dialog.level === "L0" ? String(rule.title).length + String(rule.content).length : 0
+      const nextL0Chars = dialog.level === "L0"
+        ? l0Chars - beforeChars + title.trim().length + content.replaceAll("\r\n", "\n").trim().length
+        : 0
 
       function submit() {
         const nextTitle = title.trim()
@@ -148,6 +200,12 @@ window.__ModuleLoader__.load({
             }),
           ),
           h("p", { className: "rcx-help" }, "正文会原样出现在规则上下文中。"),
+          dialog.level === "L0"
+            ? h("p", { className: "rcx-help" + (nextL0Chars > L0_BUDGET ? " rcx-budget-over" : "") },
+                "保存后 L0 规则约 " + nextL0Chars + " 字，建议上限 " + L0_BUDGET + " 字。"
+                  + (nextL0Chars > L0_BUDGET ? " 已超出预算，建议精简或降级为 L1。" : ""))
+            : null,
+          editing ? renderPreview(rule.content ?? "", content) : null,
           localError ? h("p", { className: "rcx-error", role: "alert" }, localError) : null,
           error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
         ),
@@ -159,14 +217,15 @@ window.__ModuleLoader__.load({
       const category = dialog.category
       const [name, setName] = useState(editing ? category.name : "")
       const [description, setDescription] = useState(editing ? category.description : "")
+      const [examples, setExamples] = useState(editing ? (category.examples ?? "") : "")
       const [localError, setLocalError] = useState("")
 
       function submit() {
         const nextName = name.trim()
         if (!nextName) { setLocalError("请填写分类名称"); return }
         setLocalError("")
-        if (editing) onSubmit({ action: "category.update", id: category.id, name: nextName, description: description.trim() })
-        else onSubmit({ action: "category.add", name: nextName, description: description.trim() })
+        if (editing) onSubmit({ action: "category.update", id: category.id, name: nextName, description: description.trim(), examples: examples.trim() })
+        else onSubmit({ action: "category.add", name: nextName, description: description.trim(), examples: examples.trim() })
       }
 
       const footer = [
@@ -200,6 +259,16 @@ window.__ModuleLoader__.load({
               value: description,
               onChange: event => setDescription(event.target.value),
               placeholder: "说明这类任务包含什么、与哪些分类同时加载",
+              rows: 4,
+            }),
+          ),
+          h("label", { className: "rcx-field" },
+            h("span", { className: "rcx-label" }, "适用示例（可选，每行一条）"),
+            h("textarea", {
+              className: "rcx-textarea",
+              value: examples,
+              onChange: event => setExamples(event.target.value),
+              placeholder: "例如：修复登录接口偶发 500\n例如：给商品列表增加分页",
               rows: 4,
             }),
           ),
@@ -279,6 +348,61 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function HistoryDialog({ history, currentRevision, busy, error, onClose, onSubmit }) {
+      const [pendingId, setPendingId] = useState("")
+      const entries = Array.isArray(history) ? history.slice().reverse() : []
+      const pending = entries.find(entry => entry.id === pendingId)
+      const footer = pending
+        ? [
+            h(Button, { key: "back", variant: "outline", onClick: () => setPendingId(""), disabled: busy }, "返回列表"),
+            h(Button, {
+              key: "restore",
+              variant: "primary",
+              disabled: busy,
+              onClick: () => onSubmit({ action: "history.restore", id: pending.id }),
+            }, busy ? "恢复中…" : "确认恢复"),
+          ]
+        : [h(Button, { key: "close", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "关闭")]
+
+      return h(Modal, {
+        open: true,
+        onClose: () => { if (!busy) onClose() },
+        title: "规则历史版本",
+        closeLabel: "关闭",
+        className: "rcx-modal",
+        contentClassName: "rcx-modal-content",
+        footer,
+      },
+        h("div", { className: "rcx-form" },
+          pending
+            ? h(React.Fragment, null,
+                h("p", { className: "rcx-message" }, "确认恢复历史版本「" + (pending.summary || pending.action || "规则库变更") + "」吗？"),
+                h("p", { className: "rcx-help" }, "会以变更前 revision " + pending.revision + " 的快照覆盖当前规则与 AGENTS.md，并生成 revision " + (currentRevision + 1) + "；恢复前的状态也会记入历史，可再次恢复。"),
+              )
+            : h(React.Fragment, null,
+                h("p", { className: "rcx-message" }, "当前 revision " + currentRevision + "。每次保存前会保留一份快照，最多 " + 30 + " 份。"),
+                entries.length === 0
+                  ? h("p", { className: "rcx-empty" }, "还没有可恢复的历史版本。")
+                  : h("div", { className: "rcx-history-list" },
+                      entries.map(entry => h("div", { className: "rcx-history-item", key: entry.id },
+                        h("p", { className: "rcx-history-title" }, entry.summary || entry.action || "规则库变更"),
+                        h("p", { className: "rcx-history-meta" }, "变更前 revision " + entry.revision + " · " + formatTime(entry.at)),
+                        h("div", { className: "rcx-actions" },
+                          h(Button, {
+                            size: "sm",
+                            variant: "ghost",
+                            disabled: busy,
+                            onClick: () => setPendingId(entry.id),
+                          }, "恢复到此版本"),
+                        ),
+                      )),
+                    ),
+              ),
+          error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
+        ),
+      )
+    }
+
     function RuleContextSection() {
       const [doc, setDoc] = useState(null)
       const [paths, setPaths] = useState(null)
@@ -290,6 +414,8 @@ window.__ModuleLoader__.load({
       const [tab, setTab] = useState("L0")
       const [expanded, setExpanded] = useState(() => new Set())
       const [dialog, setDialog] = useState(null)
+      const [history, setHistory] = useState([])
+      const [query, setQuery] = useState("")
 
       const reload = useCallback(async () => {
         setLoading(true)
@@ -298,6 +424,7 @@ window.__ModuleLoader__.load({
           const payload = await apiRequest(null)
           setDoc(payload.document)
           setPaths(payload.paths)
+          setHistory(payload.history || [])
         } catch (err) {
           setLoadError(err.message || String(err))
         } finally {
@@ -325,13 +452,15 @@ window.__ModuleLoader__.load({
         setError("")
         setNotice("")
         try {
-          const payload = await apiRequest(action)
+          const payload = await apiRequest({ ...action, expectedRevision: doc ? doc.revision : undefined })
           setDoc(payload.document)
           setPaths(payload.paths)
+          setHistory(payload.history || [])
           setDialog(null)
           setNotice("已保存")
         } catch (err) {
           setError(err.message || String(err))
+          if (err && err.status === 409) await reload()
         } finally {
           setBusy(false)
         }
@@ -374,8 +503,15 @@ window.__ModuleLoader__.load({
 
       const rules = Array.isArray(doc.rules) ? doc.rules : []
       const categories = Array.isArray(doc.categories) ? doc.categories : []
-      const l0 = orderRules(rules.filter(rule => rule.level === "L0"))
-      const l1 = rules.filter(rule => rule.level === "L1")
+      const allL0 = orderRules(rules.filter(rule => rule.level === "L0"))
+      const allL1 = rules.filter(rule => rule.level === "L1")
+      const queryText = query.trim().toLowerCase()
+      const textHit = value => !queryText || String(value ?? "").toLowerCase().includes(queryText)
+      const ruleHit = rule => textHit(rule.number) || textHit(rule.title) || textHit(rule.content)
+      const l0 = allL0.filter(ruleHit)
+      const l1 = allL1.filter(ruleHit)
+      const visibleCategories = categories.filter(cat => textHit(cat.name) || textHit(cat.description) || textHit(cat.examples) || l1.some(rule => rule.categoryId === cat.id))
+      const l0Chars = allL0.reduce((total, rule) => total + String(rule.title ?? "").length + String(rule.content ?? "").length, 0)
 
       function openRuleEditor(mode, rule, level, categoryId) {
         openDialog({ kind: "rule", mode, rule, level, categoryId })
@@ -449,9 +585,12 @@ window.__ModuleLoader__.load({
             h("p", { className: "rcx-hint" }, "以下规则每次会话自动加载。"),
             h(Button, { variant: "primary", size: "sm", onClick: () => openRuleAdd("L0", null) }, "新增 L0 规则"),
           ),
+          h("p", { className: "rcx-hint" + (l0Chars > L0_BUDGET ? " rcx-budget-over" : "") },
+            "L0 当前约 " + l0Chars + " 字 / 建议上限 " + L0_BUDGET + " 字。"
+              + (l0Chars > L0_BUDGET ? " 已超出预算，请精简规则或降级为 L1。" : "")),
           l0.length > 0
             ? h("div", { className: "rcx-card" }, l0.map(renderRule))
-            : h("p", { className: "rcx-empty" }, "L0 规则底座为空。"),
+            : h("p", { className: "rcx-empty" }, queryText ? "没有匹配的 L0 规则。" : "L0 规则底座为空。"),
         )
       }
 
@@ -461,9 +600,9 @@ window.__ModuleLoader__.load({
             h("p", { className: "rcx-hint" }, "L1 规则按任务分类按需加载。分类名称与说明会写入 L0 底座的「任务分类路由」。"),
             h(Button, { variant: "primary", size: "sm", onClick: () => openDialog({ kind: "category", mode: "add" }) }, "新增任务分类"),
           ),
-          categories.length === 0
-            ? h("p", { className: "rcx-empty" }, "还没有 L1 任务分类。点击「新增任务分类」开始。")
-            : categories.map(cat => {
+          visibleCategories.length === 0
+            ? h("p", { className: "rcx-empty" }, queryText ? "没有匹配的 L1 分类或规则。" : "还没有 L1 任务分类。点击「新增任务分类」开始。")
+            : visibleCategories.map(cat => {
                 const own = orderRules(l1.filter(rule => rule.categoryId === cat.id))
                 return h("div", { className: "rcx-card", key: cat.id },
                   h("div", { className: "rcx-card-head" },
@@ -490,27 +629,51 @@ window.__ModuleLoader__.load({
       let activeDialog = null
       if (dialog) {
         const common = { busy, error, onClose: closeDialog, onSubmit: submitAction }
-        if (dialog.kind === "rule") activeDialog = h(RuleEditorDialog, { ...common, dialog, categories, key: "rule-" + (dialog.rule ? dialog.rule.id : "new") })
+        if (dialog.kind === "rule") activeDialog = h(RuleEditorDialog, { ...common, dialog, categories, l0Chars, key: "rule-" + (dialog.rule ? dialog.rule.id : "new") })
         else if (dialog.kind === "category") activeDialog = h(CategoryEditorDialog, { ...common, dialog, key: "category-" + (dialog.category ? dialog.category.id : "new") })
         else if (dialog.kind === "move-to-l1") activeDialog = h(MoveToL1Dialog, { ...common, dialog, categories, key: "move-" + dialog.rule.id })
         else if (dialog.kind === "confirm") activeDialog = h(ConfirmDialog, { ...common, dialog, key: "confirm-" + (dialog.action && dialog.action.action) + "-" + (dialog.action && dialog.action.id) })
+        else if (dialog.kind === "history") activeDialog = h(HistoryDialog, { ...common, history, currentRevision: Number.isFinite(doc.revision) ? doc.revision : 0, key: "history" })
       }
 
       return h(React.Fragment, null,
         h("div", { className: "rcx-section" },
           h("h2", { className: "rcx-heading" }, "规则管理"),
           h("p", { className: "rcx-intro" }, "每次会话自动加载 L0 规则底座。L1 的任务分类规则不预载：主代理判断任务类型后，按底座的「任务分类路由」调用 rule_context_load 按需加载。"),
-          initializationPending ? h("p", { className: "rcx-intro", role: "status" }, "首次初始化正在进行：原 AGENTS.md 已备份并临时整份保留为一条 L0，自动分类会话正在运行；提交后本页会自动刷新。") : null,
-          doc.initialization?.status === "fallback" ? h("p", { className: "rcx-error", role: "alert" }, "自动分类会话未成功启动，已保留整份旧规则为一条 L0 兜底规则；你可以在本页手工分级分类。") : null,
+          initializationPending ? h(React.Fragment, null,
+            h("p", { className: "rcx-intro", role: "status" }, "首次初始化正在进行：原 AGENTS.md 已备份并临时整份保留为一条 L0，自动分类会话正在运行；提交后本页会自动刷新。"),
+            h("div", { className: "rcx-actions" },
+              h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => submitAction({ action: "initialization.retry" }) }, "重新发起自动分类"),
+              h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => submitAction({ action: "initialization.cancel" }) }, "取消自动分类"),
+            ),
+          ) : null,
+          doc.initialization?.status === "fallback" ? h(React.Fragment, null,
+            h("p", { className: "rcx-error", role: "alert" }, "自动分类未完成：" + (doc.initialization.message || "自动分类会话未成功启动，已保留整份旧规则为一条 L0 兜底规则；你可以在本页手工分级分类。")),
+            h("div", { className: "rcx-actions" },
+              h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: () => submitAction({ action: "initialization.retry" }) }, "重试自动分类"),
+            ),
+          ) : null,
           h("div", { className: "rcx-stats" },
-            h("span", null, "L0 规则底座 " + l0.length + " 条"),
+            h("span", null, "L0 规则底座 " + allL0.length + " 条"),
             h("span", null, "L1 任务分类 " + categories.length + " 个"),
-            h("span", null, "L1 规则 " + l1.length + " 条"),
+            h("span", null, "L1 规则 " + allL1.length + " 条"),
             notice ? h("span", { className: "rcx-notice", role: "status" }, notice) : null,
           ),
           h("div", { className: "rcx-tabs", role: "tablist", "aria-label": "规则分级" },
             h("button", { type: "button", role: "tab", "aria-selected": tab === "L0", "data-active": tab === "L0", className: "rcx-tab", onClick: () => setTab("L0") }, "L0 规则底座"),
             h("button", { type: "button", role: "tab", "aria-selected": tab === "L1", "data-active": tab === "L1", className: "rcx-tab", onClick: () => setTab("L1") }, "L1 任务分类"),
+          ),
+          h("div", { className: "rcx-toolbar" },
+            h("div", { className: "rcx-search" },
+              h(Input, {
+                value: query,
+                onChange: event => setQuery(event.target.value),
+                placeholder: "搜索规则标题、正文或分类…",
+                "aria-label": "搜索规则",
+              }),
+            ),
+            query ? h(Button, { size: "sm", variant: "ghost", onClick: () => setQuery("") }, "清空搜索") : null,
+            h(Button, { size: "sm", variant: "outline", onClick: () => openDialog({ kind: "history" }) }, "历史版本 · revision " + (Number.isFinite(doc.revision) ? doc.revision : 0)),
           ),
           loadError ? h("p", { className: "rcx-error", role: "alert" }, loadError) : null,
           tab === "L0" ? renderL0() : renderL1(),

@@ -4,7 +4,7 @@
  * 单一数据源是 $DSH_HOME/rules/rules.json。本插件只负责维护该文件、生成 L0 底座与响应设置页请求。
  */
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -13,10 +13,14 @@ export const inject = ['tools', 'webServer', 'sessionController']
 
 const API_PATH = '/api/rule-context'
 const MAX_BODY = 4 * 1024 * 1024
+const HISTORY_LIMIT = 30
+const INIT_TIMEOUT_MS = 10 * 60 * 1000
 const GENERATED_NOTICE = '<!-- 本文件由 DSH 规则管理插件（rule-context）依据 rules/rules.json 自动生成；请勿手工编辑，改动会被下次保存覆盖。 -->'
 const LEGACY_RULE_TITLE = '原有规则（自动导入）'
 let hostContext = null
 let initializing = null
+const loadedBySession = new Map()
+let loadLogWrite = Promise.resolve()
 
 function dshHome() {
   return process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
@@ -28,11 +32,17 @@ function rulePaths() {
     data: join(home, 'rules', 'rules.json'),
     agents: join(home, 'AGENTS.md'),
     initState: join(home, 'rules', '.initialization.json'),
+    history: join(home, 'rules', 'history.json'),
+    loadLog: join(home, 'rules', 'load-log.jsonl'),
   }
 }
 
 function oneLine(value) {
   return String(value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+function categoryExamples(value) {
+  return String(value ?? '').split(/\r?\n/).map(line => line.trim().replace(/^[-*]\s+/, '')).filter(Boolean)
 }
 
 function ruleSort(a, b) {
@@ -65,6 +75,8 @@ export function compileAgents(doc) {
     lines.push('')
     for (const cat of cats) {
       lines.push(`- \`${cat.id}\` **${cat.name}**：${oneLine(cat.description)}`)
+      const examples = categoryExamples(cat.examples)
+      if (examples.length > 0) lines.push(`  - 适用示例：${examples.join('；')}`)
     }
     lines.push('')
     lines.push('可以多选并多次调用，例如改前端页面时加载 `code-change` 与 `frontend`，SQL 慢查询排查时加载 `troubleshooting` 与 `sql-optimization`。只加载与本次任务相关的分类；任务范围变化时再补载。')
@@ -92,6 +104,8 @@ export function loadRulesText(doc, categoryIds) {
     '# L1 任务分类规则（按需加载）',
     '',
     '以下为本次按需加载的 L1 规则。L0 规则底座仍然生效；未加载的分类规则不适用。',
+    '',
+    `规则库版本：revision ${Number.isFinite(doc.revision) ? doc.revision : 0}${doc.updatedAt ? ` · ${doc.updatedAt}` : ''}`,
   ]
   if (missing.length > 0) lines.push('', `注意：没有找到这些分类：${missing.join('、')}（已忽略）。`)
   let count = 0
@@ -99,6 +113,8 @@ export function loadRulesText(doc, categoryIds) {
     const own = rules.filter(rule => rule.level === 'L1' && rule.categoryId === cat.id).slice().sort(ruleSort)
     lines.push('', `## 任务分类：${cat.name}（${cat.id}）`)
     if (oneLine(cat.description)) lines.push('', `分类说明：${oneLine(cat.description)}`)
+    const examples = categoryExamples(cat.examples)
+    if (examples.length > 0) lines.push('', `适用示例：${examples.join('；')}`)
     for (const rule of own) {
       lines.push('', `### ${rule.number}. ${rule.title}`, '', String(rule.content ?? '').trim())
       count += 1
@@ -150,6 +166,7 @@ export function applyAction(doc, action) {
         id: `category-${randomUUID().slice(0, 8)}`,
         name: categoryName,
         description: cleanOptional(action.description, '分类说明'),
+        examples: cleanOptional(action.examples, '适用示例'),
       })
       break
     }
@@ -160,6 +177,7 @@ export function applyAction(doc, action) {
       if (next.categories.some(item => item.id !== cat.id && item.name === categoryName)) fail('已有同名分类')
       cat.name = categoryName
       cat.description = cleanOptional(action.description, '分类说明')
+      cat.examples = cleanOptional(action.examples, '适用示例')
       break
     }
     case 'category.delete': {
@@ -228,6 +246,158 @@ export function applyAction(doc, action) {
 
   next.revision = (Number.isFinite(next.revision) ? next.revision : 0) + 1
   next.updatedAt = now
+  return next
+}
+
+function assertExpectedRevision(doc, expected) {
+  if (!Number.isInteger(expected)) fail('请求缺少 expectedRevision，请刷新页面后重试')
+  const current = Number.isFinite(doc.revision) ? doc.revision : 0
+  if (expected !== current) {
+    const error = new Error('规则已被其他窗口或进程修改，请刷新后重试')
+    error.status = 409
+    error.revision = current
+    throw error
+  }
+}
+
+export function applyGuardedAction(doc, action) {
+  assertExpectedRevision(doc, action?.expectedRevision)
+  return applyAction(doc, action)
+}
+
+async function readHistoryFile() {
+  let text
+  try {
+    text = await readFile(rulePaths().history, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { version: 1, entries: [] }
+    fail(`无法读取规则历史：${error?.message ?? error}`, 500)
+  }
+  let history
+  try {
+    history = JSON.parse(text)
+  } catch (error) {
+    fail(`规则历史不是有效 JSON：${error?.message ?? error}`, 500)
+  }
+  if (!isRecord(history) || !Array.isArray(history.entries)) fail('规则历史缺少 entries', 500)
+  return history
+}
+
+export async function readHistory() {
+  const history = await readHistoryFile()
+  return history.entries.map(entry => ({
+    id: entry.id,
+    at: entry.at,
+    revision: entry.revision,
+    action: entry.action,
+    summary: entry.summary,
+  }))
+}
+
+async function recordHistory(before, action, summary) {
+  const history = await readHistoryFile()
+  history.version = 1
+  history.entries.push({
+    id: `history-${randomUUID().slice(0, 8)}`,
+    at: new Date().toISOString(),
+    revision: Number.isFinite(before.revision) ? before.revision : 0,
+    action: action?.action ?? '',
+    summary: summary || '规则库变更',
+    snapshot: structuredClone(before),
+  })
+  if (history.entries.length > HISTORY_LIMIT) history.entries = history.entries.slice(-HISTORY_LIMIT)
+  await writeAtomic(rulePaths().history, JsonText(history))
+}
+
+function summarizeAction(action, before) {
+  const rules = Array.isArray(before?.rules) ? before.rules : []
+  const categories = Array.isArray(before?.categories) ? before.categories : []
+  const rule = rules.find(item => item.id === action.id)
+  const category = categories.find(item => item.id === action.id)
+  const ruleTitle = rule?.title || action.title || '未知规则'
+  const categoryName = category?.name || action.name || '未知分类'
+  switch (action.action) {
+    case 'category.add': return `新增任务分类「${oneLine(action.name)}」`
+    case 'category.update': return `编辑任务分类「${oneLine(action.name)}」`
+    case 'category.delete': return `删除任务分类「${categoryName}」`
+    case 'rule.add': return `新增规则「${oneLine(action.title)}」`
+    case 'rule.update': return `编辑规则「${ruleTitle}」`
+    case 'rule.delete': return `删除规则「${ruleTitle}」`
+    case 'rule.move': return `调整规则「${ruleTitle}」为 ${action.level}`
+    case 'initialization.retry': return '重试自动分类初始化'
+    case 'initialization.cancel': return '取消自动分类初始化'
+    case 'initialization.timeout': return '自动分类超时，转为 L0 兜底'
+    case 'history.restore': return '恢复历史版本'
+    default: return '规则库变更'
+  }
+}
+
+export function restoreHistoryEntry(current, entry) {
+  if (!isRecord(entry?.snapshot) || !Array.isArray(entry.snapshot.rules) || !Array.isArray(entry.snapshot.categories)) {
+    fail('历史快照不完整', 500)
+  }
+  const next = structuredClone(entry.snapshot)
+  next.revision = (Number.isFinite(current.revision) ? current.revision : 0) + 1
+  next.updatedAt = new Date().toISOString()
+  next.restoredFrom = { historyId: entry.id, at: entry.at, revision: entry.revision }
+  return next
+}
+
+function isInitializationStale(doc, now = Date.now()) {
+  const started = Date.parse(doc?.initialization?.startedAt ?? '')
+  return doc?.initialization?.status === 'pending'
+    && Number.isFinite(started)
+    && now - started >= INIT_TIMEOUT_MS
+}
+
+function expireInitialization(doc, now = Date.now()) {
+  const at = new Date(now).toISOString()
+  const next = structuredClone(doc)
+  next.revision = (Number.isFinite(doc.revision) ? doc.revision : 0) + 1
+  next.updatedAt = at
+  next.initialization = {
+    ...doc.initialization,
+    status: 'fallback',
+    timedOut: true,
+    failedAt: at,
+    message: '自动分类超过 10 分钟未提交，已保留旧规则为 L0 兜底；可重试自动分类或手工拆分。',
+  }
+  return next
+}
+
+function retryInitialization(doc, now = Date.now()) {
+  const at = new Date(now).toISOString()
+  const next = structuredClone(doc)
+  next.revision = (Number.isFinite(doc.revision) ? doc.revision : 0) + 1
+  next.updatedAt = at
+  next.initialization = {
+    ...(doc.initialization ?? {}),
+    status: 'pending',
+    startedAt: at,
+    retryCount: (Number.isInteger(doc.initialization?.retryCount) ? doc.initialization.retryCount : 0) + 1,
+  }
+  delete next.initialization.failedAt
+  delete next.initialization.message
+  delete next.initialization.timedOut
+  delete next.initialization.cancelled
+  delete next.initialization.cancelledAt
+  return next
+}
+
+function cancelInitialization(doc, now = Date.now()) {
+  const at = new Date(now).toISOString()
+  const next = structuredClone(doc)
+  next.revision = (Number.isFinite(doc.revision) ? doc.revision : 0) + 1
+  next.updatedAt = at
+  next.initialization = {
+    ...doc.initialization,
+    status: 'fallback',
+    cancelled: true,
+    cancelledAt: at,
+    message: '自动分类已取消，已保留旧规则为 L0 兜底规则；可手工分级分类，也可稍后重试。',
+  }
+  delete next.initialization.failedAt
+  delete next.initialization.timedOut
   return next
 }
 
@@ -397,7 +567,12 @@ export function applyInitializationSubmission(doc, state, payload) {
     if (catNames.has(catName)) fail(`分类名称重复：${catName}`)
     catIds.add(id)
     catNames.add(catName)
-    categories.push({ id, name: catName, description: cleanOptional(item.description, '分类说明') })
+    categories.push({
+      id,
+      name: catName,
+      description: cleanOptional(item.description, '分类说明'),
+      examples: cleanOptional(item.examples, '适用示例'),
+    })
   }
   if (!Array.isArray(state.blocks) || state.blocks.length === 0) fail('缺少待分类的规则块', 500)
   const blocks = new Map(state.blocks.map(block => [block.id, block]))
@@ -462,6 +637,7 @@ export function createInitSubmitTool() {
               id: { type: 'string' },
               name: { type: 'string' },
               description: { type: 'string' },
+              examples: { type: 'string' },
             },
             required: ['id', 'name'],
           },
@@ -546,11 +722,21 @@ function JsonText(doc) {
   return JSON.stringify(doc, null, 2) + '\n'
 }
 
-async function syncAgents(doc) {
+async function syncAgents(doc, ctx) {
   const { agents } = rulePaths()
   let current = null
-  try { current = await readFile(agents, 'utf8') } catch { /* 首次生成允许文件不存在 */ }
+  try {
+    current = await readFile(agents, 'utf8')
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
   const generated = compileAgents(doc)
+  if (current !== null && current !== generated) {
+    const stamp = new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-')
+    const backup = join(dshHome(), 'rules', 'backup', `AGENTS-external-${stamp}.md`)
+    await writeAtomic(backup, current)
+    ctx?.logger?.warn?.(`rule-context: 检测到 AGENTS.md 被外部修改，已备份到 ${backup} 并重建`)
+  }
   if (current !== generated) await writeAtomic(agents, generated)
 }
 
@@ -598,26 +784,79 @@ async function handleRequest(ctx, req, res) {
   try {
     if (!sameOrigin(req)) return sendJson(res, 403, { error: '跨源请求被拒绝' })
     if (req.method === 'GET') {
-      const doc = await readStore()
+      let doc = await readStore()
+      if (isInitializationStale(doc)) {
+        const before = doc
+        doc = expireInitialization(doc)
+        await recordHistory(before, { action: 'initialization.timeout' }, summarizeAction({ action: 'initialization.timeout' }, before))
+        await saveStore(doc)
+      }
       const paths = rulePaths()
-      return sendJson(res, 200, { document: doc, paths: { data: paths.data, agents: paths.agents } })
+      return sendJson(res, 200, {
+        document: doc,
+        paths: { data: paths.data, agents: paths.agents },
+        history: await readHistory(),
+      })
     }
     if (req.method === 'POST') {
       const contentType = String(req.headers['content-type'] ?? '').toLowerCase()
       if (!contentType.startsWith('application/json')) return sendJson(res, 415, { error: 'Content-Type 必须为 application/json' })
       const action = await readJsonBody(req)
       const current = await readStore()
-      const next = applyAction(current, action)
-      await saveStore(next)
+      let next
+      if (action?.action === 'history.restore') {
+        assertExpectedRevision(current, action.expectedRevision)
+        if (typeof action.id !== 'string' || action.id.trim() === '') fail('缺少历史记录 id')
+        const history = await readHistoryFile()
+        const entry = history.entries.find(item => item.id === action.id)
+        if (!entry) fail('未找到该历史版本', 404)
+        next = restoreHistoryEntry(current, entry)
+        await recordHistory(current, action, `恢复到修订 ${entry.revision}：${entry.summary || entry.action || ''}`)
+        await saveStore(next)
+      } else if (action?.action === 'initialization.retry') {
+        assertExpectedRevision(current, action.expectedRevision)
+        if (!current.initialization) fail('当前没有可重试的规则初始化', 409)
+        if (current.initialization.status === 'done') fail('规则初始化已完成，无需重试', 409)
+        const state = await readInitState()
+        if (!state || !Array.isArray(state.blocks) || state.blocks.length === 0) {
+          fail('没有可用于重试的待分类规则块；请检查 rules/.initialization.json，或手工分级分类', 409)
+        }
+        next = retryInitialization(current)
+        await recordHistory(current, action, summarizeAction(action, current))
+        await saveStore(next)
+        state.startedAt = next.initialization.startedAt
+        state.baseRevision = next.revision
+        delete state.sessionId
+        await writeAtomic(rulePaths().initState, JsonText(state))
+        if (hostContext) await startClassificationSession(state, hostContext)
+        next = await readStore()
+      } else if (action?.action === 'initialization.cancel') {
+        assertExpectedRevision(current, action.expectedRevision)
+        if (current.initialization?.status !== 'pending') fail('当前没有进行中的自动分类初始化', 409)
+        next = cancelInitialization(current)
+        await recordHistory(current, action, summarizeAction(action, current))
+        await saveStore(next)
+      } else {
+        assertExpectedRevision(current, action?.expectedRevision)
+        next = applyAction(current, action)
+        await recordHistory(current, action, summarizeAction(action, current))
+        await saveStore(next)
+      }
       const paths = rulePaths()
-      return sendJson(res, 200, { document: next, paths: { data: paths.data, agents: paths.agents } })
+      return sendJson(res, 200, {
+        document: next,
+        paths: { data: paths.data, agents: paths.agents },
+        history: await readHistory(),
+      })
     }
     res.setHeader('allow', 'GET, POST')
     return sendJson(res, 405, { error: 'Method Not Allowed' })
   } catch (error) {
     const status = Number.isInteger(error?.status) ? error.status : 500
     if (status === 500) ctx?.logger?.warn?.(`rule-context: ${error?.message ?? error}`)
-    if (!res.headersSent) sendJson(res, status, { error: error?.message ?? '服务器内部错误' })
+    const payload = { error: error?.message ?? '服务器内部错误' }
+    if (Number.isInteger(error?.revision)) payload.revision = error.revision
+    if (!res.headersSent) sendJson(res, status, payload)
     else if (!res.writableEnded) res.end()
   }
 }
@@ -636,6 +875,10 @@ export function createLoadTool() {
           items: { type: 'string' },
           description: 'AGENTS.md 路由中列出的任务分类 id；例如 ["code-change", "frontend"]。',
         },
+        force: {
+          type: 'boolean',
+          description: '设为 true 时忽略本会话已加载记录，重新返回规则正文（上下文被压缩后使用）。',
+        },
       },
       required: ['categories'],
     },
@@ -645,9 +888,46 @@ export function createLoadTool() {
         return [{ type: 'text', text: String(value ?? '') }]
       },
     },
-    async execute(args) {
+    async execute(args, exec) {
       const doc = await readStore()
-      return loadRulesText(doc, Array.isArray(args?.categories) ? args.categories : [])
+      const requested = Array.isArray(args?.categories)
+        ? [...new Set(args.categories.filter(id => typeof id === 'string' && id.trim() !== '').map(id => id.trim()))]
+        : []
+      const validIds = new Set((doc.categories ?? []).map(cat => cat.id))
+      const valid = requested.filter(id => validIds.has(id))
+      const invalid = requested.filter(id => !validIds.has(id))
+      const force = args?.force === true
+      const agentId = exec?.agent?.id ?? null
+      const revision = Number.isFinite(doc.revision) ? doc.revision : 0
+      const previous = agentId ? loadedBySession.get(agentId) : null
+      const sameRevision = Boolean(previous && previous.revision === revision)
+      const fresh = !force && sameRevision ? valid.filter(id => !previous.ids.has(id)) : valid
+      const already = !force && sameRevision ? valid.filter(id => previous.ids.has(id)) : []
+      let text
+      if (valid.length > 0 && fresh.length === 0 && already.length === valid.length) {
+        const missingNotice = invalid.length > 0 ? `没有找到任务分类：${invalid.join('、')}。` : ''
+        text = `${missingNotice}本会话已在规则库 revision ${revision} 加载过这些分类（${already.join('、')}）。为节省上下文不重复返回规则正文；如上下文已压缩、需要重新注入，请将 force 设为 true 再次调用。`
+      } else {
+        text = loadRulesText(doc, [...fresh, ...invalid])
+      }
+      if (agentId && valid.length > 0) {
+        if (sameRevision) for (const id of fresh) previous.ids.add(id)
+        else loadedBySession.set(agentId, { revision, ids: new Set(fresh) })
+      }
+      loadLogWrite = loadLogWrite
+        .then(() => appendFile(rulePaths().loadLog, JSON.stringify({
+          at: new Date().toISOString(),
+          agentId,
+          revision,
+          requested,
+          invalid,
+          loaded: fresh,
+          already,
+          forced: force,
+        }) + '\n', 'utf8'))
+        .catch(error => hostContext?.logger?.warn?.(`rule-context: 写加载日志失败：${error?.message ?? error}`))
+      await loadLogWrite
+      return text
     },
   }
 }
@@ -668,7 +948,7 @@ export function apply(ctx) {
 async function syncAgentsAfterStart(ctx) {
   try {
     const doc = await readStore()
-    await syncAgents(doc)
+    await syncAgents(doc, ctx)
   } catch (error) {
     ctx.logger?.warn?.(`rule-context: 初始化底座失败：${error?.message ?? error}`)
   }
@@ -678,10 +958,24 @@ export const __testing = {
   compileAgents,
   loadRulesText,
   applyAction,
+  applyGuardedAction,
+  assertExpectedRevision,
+  readHistory,
+  recordHistory,
+  restoreHistoryEntry,
+  isInitializationStale,
+  expireInitialization,
+  retryInitialization,
+  cancelInitialization,
+  INIT_TIMEOUT_MS,
+  HISTORY_LIMIT,
   rulePaths,
   API_PATH,
   splitLegacyRules,
   applyInitializationSubmission,
   createInitSubmitTool,
   initializeStore,
+  handleRequest,
+  syncAgents,
+  resetLoadTracking() { loadedBySession.clear() },
 }

@@ -9,6 +9,13 @@
 - **自动生成 L0 底座**：规则保存在 `$DSH_HOME/rules/rules.json`，每次保存都会同步生成 `$DSH_HOME/AGENTS.md`。
 - **按需加载 L1**：主代理先读取底座中的「任务分类路由」，再调用 `rule_context_load` 加载命中的分类。可一次加载多个相关分类。
 - **首次下载自动初始化**：没有规则数据时，插件会自动初始化；若机器上已有旧 `AGENTS.md`，会先备份并自动发起一个本地分类会话，把旧规则分到 L0 与各个 L1 分类。
+- **并发保护与历史恢复**：保存时带 `expectedRevision`；过期返回 409 并刷新当前规则。每次变更前保存快照，可在设置页「历史版本」中恢复（保留最近 30 份）。
+- **初始化兜底**：自动分类超过 10 分钟未提交会转为兜底状态；设置页可重试自动分类或取消。取消后旧规则仍完整保留为一条 L0。
+- **底座文件一致性**：启动时若发现 `AGENTS.md` 被外部手工修改，会先备份外部文本到 `rules/backup/`，再按 `rules.json` 重建。
+- **加载审计与去重**：同一会话对同一 revision 已加载的分类不会重复返回正文，日志写入 `rules/load-log.jsonl`；上下文被压缩后可用 `force: true` 重新加载。
+- **路由示例与评测集**：分类可填「适用示例」，会进入底座路由与 L1 加载文本；`docs/routing-eval.json` 提供 28 条中文路由评测用例。
+- **搜索、预算与预览**：设置页可按标题/正文/分类搜索；L0 页显示字数与 12000 字建议预算；编辑规则时显示增删行预览。
+- 本插件不再需要原先每 8 回合重申整份规则的 `rule-reminder`；`rules/load-log.jsonl` 会记录按需加载历史。
 
 ## 安装
 
@@ -35,8 +42,9 @@ dsh plugin --profile <profile> add dsh-rule-context
    - 原文会按 Markdown 标题切成文本块，保存到 `$DSH_HOME/rules/.initialization.json`；
    - 插件会用本地默认预设新建一个 DSH 会话，让它读取这些块，并通过 `rule_context_init_submit` 工具提交「分类 + 每个块的 L0/L1 指派」；
    - 提交后，兜底规则被替换为分类后的规则，底座文件也会重新生成。
-3. 自动分类会话启动失败时，会保留整份 L0 兜底规则，规则管理页也会提示；可手工继续拆分。
-4. 首次初始化提交前若手工修改过规则，自动提交会放弃覆盖，避免冲掉用户改动。
+3. 自动分类会话启动失败时会保留整份 L0 兜底规则，规则管理页会提示；可手工拆分或点击「重试自动分类」。
+4. 自动分类 10 分钟未提交会显示超时状态，可重试或取消；重试会更新会话与 revision 基线。
+5. 首次初始化提交前若手工修改过规则，自动提交会放弃覆盖，避免冲掉用户改动。
 
 自动分类会新建本地 DSH 会话并消耗模型调用。它不会把规则上传到任何外部服务。
 
@@ -49,7 +57,9 @@ dsh plugin --profile <profile> add dsh-rule-context
 | `$DSH_HOME/rules/rules.json` | 唯一规则数据源（分类、规则、revision、初始化状态） |
 | `$DSH_HOME/AGENTS.md` | 自动生成的 L0 底座，请勿手工编辑 |
 | `$DSH_HOME/rules/.initialization.json` | 首次初始化的临时分类状态，完成后删除 |
-| `$DSH_HOME/rules/backup/` | 旧规则与初始化前备份 |
+| `$DSH_HOME/rules/history.json` | 最近 30 份变更前快照（历史版本恢复） |
+| `$DSH_HOME/rules/load-log.jsonl` | `rule_context_load` 的会话加载审计日志（JSONL） |
+| `$DSH_HOME/rules/backup/` | 旧规则、外部改动 AGENTS.md 的备份 |
 
 ## 给主代理的使用方式
 
@@ -61,12 +71,21 @@ dsh plugin --profile <profile> add dsh-rule-context
    ```
 
 3. 调用 `rule_context_load`。没有命中分类时只遵守 L0 底座，不要一次加载全部 L1。
+4. 同一会话已加载同一 revision 的分类时，工具会返回提示而不重复正文；上下文被压缩需要重新注入时调用：
+
+   ```json
+   { "categories": ["code-change", "frontend"], "force": true }
+   ```
 
 ## 开发
 
 ```bash
 npm test
 ```
+
+测试包含初始化、revision 冲突、历史恢复、超时状态、加载去重、外部修改备份、HTTP API 与路由评测集校验。
+
+路由评测的使用与判定口径见 [`docs/routing-eval.md`](./docs/routing-eval.md)。
 
 插件的宿主入口是 `index.mjs`，设置页入口是 `client.js`，包装声明在 `package.json` 与 `cordis.patch.yml`。
 
