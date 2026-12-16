@@ -1,0 +1,546 @@
+window.__ModuleLoader__.load({
+  id: "dsh-rule-context",
+  factory: (require) => {
+    var module = { exports: {} }
+    var exports = module.exports
+    const React = require("react")
+    const h = React.createElement
+    const { useCallback, useEffect, useState } = React
+    const { Button, Input, Modal } = require("@deepseek-ai/dsh-client-ui-primitives")
+
+    const CSS = `
+.rcx-section { display:flex; flex-direction:column; gap:12px; max-width:760px; color:var(--dsw-alias-label-primary); }
+.rcx-heading { margin:0; font-size:18px; font-weight:600; }
+.rcx-intro { margin:0; font-size:13px; line-height:20px; color:var(--dsw-alias-label-tertiary); }
+.rcx-stats { display:flex; flex-wrap:wrap; gap:16px; font-size:12px; color:var(--dsw-alias-label-tertiary); }
+.rcx-tabs { display:flex; align-items:flex-end; gap:22px; margin-top:2px; border-bottom:.5px solid var(--dsw-alias-border-l2); }
+.rcx-tab { position:relative; border:0; background:0 0; padding:7px 1px 9px; font:inherit; font-size:13px; line-height:20px; color:var(--dsw-alias-label-tertiary); cursor:pointer; }
+.rcx-tab:hover, .rcx-tab[data-active="true"] { color:var(--dsw-alias-label-primary); }
+.rcx-tab[data-active="true"]:after, .rcx-tab:focus-visible:after { content:""; position:absolute; left:0; right:0; bottom:-1px; height:2px; border-radius:2px 2px 0 0; background:var(--dsw-alias-label-primary); }
+.rcx-tab:focus-visible { outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary)); outline-offset:2px; border-radius:2px; }
+.rcx-panel { display:flex; flex-direction:column; gap:10px; min-width:0; padding-top:2px; }
+.rcx-toolbar { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+.rcx-hint { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
+.rcx-card { border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-md); }
+.rcx-card-head { display:flex; flex-direction:column; gap:8px; padding:13px 14px 12px; }
+.rcx-cat-title { margin:0; display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:15px; font-weight:600; }
+.rcx-count { font-size:12px; font-weight:400; color:var(--dsw-alias-label-tertiary); }
+.rcx-desc { margin:0; font-size:13px; line-height:20px; color:var(--dsw-alias-label-tertiary); }
+.rcx-cat-actions, .rcx-rule-actions { display:flex; flex-wrap:wrap; gap:2px; }
+.rcx-rule { display:flex; flex-direction:column; gap:8px; padding:10px 14px; border-top:.5px solid var(--dsw-alias-border-l2); }
+.rcx-rule-head { display:flex; flex-wrap:wrap; align-items:flex-start; gap:6px; }
+.rcx-rule-toggle { flex:1; min-width:180px; display:flex; gap:8px; align-items:flex-start; padding:0; border:0; background:0 0; color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; line-height:20px; text-align:left; cursor:pointer; }
+.rcx-rule-toggle:hover { color:var(--dsw-alias-state-business-primary); }
+.rcx-rule-toggle:focus-visible { outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary)); outline-offset:2px; border-radius:2px; }
+.rcx-num { flex:none; color:var(--dsw-alias-label-tertiary); font-variant-numeric:tabular-nums; }
+.rcx-rule-title { overflow-wrap:anywhere; }
+.rcx-chevron { flex:none; color:var(--dsw-alias-label-tertiary); font-size:12px; }
+.rcx-content { margin:0; padding:10px 12px; border-radius:var(--dsw-radius-sm); background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; max-height:360px; overflow:auto; }
+.rcx-empty { margin:0; padding:14px; font-size:13px; color:var(--dsw-alias-label-tertiary); }
+.rcx-notice { font-size:12px; color:var(--dsw-alias-label-tertiary); }
+.rcx-error { margin:0; font-size:13px; line-height:20px; color:var(--dsw-alias-state-error-primary); }
+.rcx-footer-note { margin:4px 0 0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); overflow-wrap:anywhere; }
+.rcx-form { display:flex; flex-direction:column; gap:12px; }
+.rcx-field { display:flex; flex-direction:column; gap:6px; }
+.rcx-label { font-size:12px; line-height:18px; font-weight:500; color:var(--dsw-alias-label-secondary); }
+.rcx-help { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
+.rcx-textarea { box-sizing:border-box; width:100%; min-height:170px; resize:vertical; padding:8px 10px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-md); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; line-height:20px; }
+.rcx-textarea:focus, .rcx-select:focus { outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary)); outline-offset:2px; }
+.rcx-select { box-sizing:border-box; width:100%; height:32px; padding:0 8px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-md); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; }
+.rcx-message { margin:0; font-size:13px; line-height:20px; color:var(--dsw-alias-label-secondary); }
+.rcx-modal { width:min(620px,100%); max-height:calc(100vh - 80px); }
+.rcx-modal-content { overflow-y:auto; min-height:0; }
+.rcx-cat-owner { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
+@media (max-width: 640px) {
+  .rcx-toolbar { align-items:flex-start; }
+  .rcx-modal { width:100%; }
+}
+`
+
+    function apiUrl() {
+      return new URL("api/rule-context", document.baseURI).href
+    }
+
+    async function apiRequest(action) {
+      let response
+      try {
+        response = await fetch(apiUrl(), action
+          ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(action) }
+          : { method: "GET", cache: "no-store", headers: { Accept: "application/json" } })
+      } catch (error) {
+        throw new Error("无法连接 DSH 服务：" + (error && error.message ? error.message : String(error)))
+      }
+      let payload = null
+      try { payload = await response.json() } catch { /* 非 JSON 错误响应 */ }
+      if (!response.ok) throw new Error(payload && payload.error ? payload.error : "请求失败（" + response.status + "）")
+      if (!payload || !payload.document) throw new Error("服务器返回格式异常")
+      return payload
+    }
+
+    function orderRules(rules) {
+      return rules.slice().sort((a, b) => (a.number ?? Number.MAX_SAFE_INTEGER) - (b.number ?? Number.MAX_SAFE_INTEGER)
+        || String(a.title).localeCompare(String(b.title), "zh-Hans-CN"))
+    }
+
+    function RuleEditorDialog({ dialog, categories, busy, error, onClose, onSubmit }) {
+      const editing = dialog.mode === "edit"
+      const rule = dialog.rule
+      const [title, setTitle] = useState(editing ? rule.title : "")
+      const [content, setContent] = useState(editing ? rule.content : "")
+      const [localError, setLocalError] = useState("")
+      const category = categories.find(cat => cat.id === dialog.categoryId)
+      const levelName = dialog.level === "L0" ? "L0 规则底座" : "L1 任务分类规则"
+
+      function submit() {
+        const nextTitle = title.trim()
+        const nextContent = content.replaceAll("\r\n", "\n").trim()
+        if (!nextTitle) { setLocalError("请填写规则标题"); return }
+        if (!nextContent) { setLocalError("请填写规则正文"); return }
+        setLocalError("")
+        if (editing) {
+          onSubmit({ action: "rule.update", id: rule.id, title: nextTitle, content: nextContent })
+        } else {
+          onSubmit({
+            action: "rule.add",
+            level: dialog.level,
+            categoryId: dialog.level === "L1" ? dialog.categoryId : null,
+            title: nextTitle,
+            content: nextContent,
+          })
+        }
+      }
+
+      const footer = [
+        h(Button, { key: "cancel", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "取消"),
+        h(Button, { key: "save", variant: "primary", onClick: submit, disabled: busy || !title.trim() || !content.trim() }, busy ? "保存中…" : "保存"),
+      ]
+
+      return h(Modal, {
+        open: true,
+        onClose: () => { if (!busy) onClose() },
+        title: (editing ? "编辑规则" : "新增规则") + " · " + levelName,
+        closeLabel: "关闭",
+        className: "rcx-modal",
+        contentClassName: "rcx-modal-content",
+        footer,
+      },
+        h("div", { className: "rcx-form" },
+          dialog.level === "L1"
+            ? h("p", { className: "rcx-cat-owner" }, "所属任务分类：" + (category ? category.name : "（未找到分类）"))
+            : h("p", { className: "rcx-cat-owner" }, "此规则保存后将被写入每次会话自动加载的 L0 规则底座。"),
+          h("label", { className: "rcx-field" },
+            h("span", { className: "rcx-label" }, "标题"),
+            h(Input, {
+              value: title,
+              onChange: event => { setTitle(event.target.value); setLocalError("") },
+              placeholder: "规则的短标题",
+              autoFocus: true,
+            }),
+          ),
+          h("label", { className: "rcx-field" },
+            h("span", { className: "rcx-label" }, "正文（Markdown）"),
+            h("textarea", {
+              className: "rcx-textarea",
+              value: content,
+              onChange: event => { setContent(event.target.value); setLocalError("") },
+              placeholder: "规则正文",
+              rows: 10,
+            }),
+          ),
+          h("p", { className: "rcx-help" }, "正文会原样出现在规则上下文中。"),
+          localError ? h("p", { className: "rcx-error", role: "alert" }, localError) : null,
+          error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
+        ),
+      )
+    }
+
+    function CategoryEditorDialog({ dialog, busy, error, onClose, onSubmit }) {
+      const editing = dialog.mode === "edit"
+      const category = dialog.category
+      const [name, setName] = useState(editing ? category.name : "")
+      const [description, setDescription] = useState(editing ? category.description : "")
+      const [localError, setLocalError] = useState("")
+
+      function submit() {
+        const nextName = name.trim()
+        if (!nextName) { setLocalError("请填写分类名称"); return }
+        setLocalError("")
+        if (editing) onSubmit({ action: "category.update", id: category.id, name: nextName, description: description.trim() })
+        else onSubmit({ action: "category.add", name: nextName, description: description.trim() })
+      }
+
+      const footer = [
+        h(Button, { key: "cancel", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "取消"),
+        h(Button, { key: "save", variant: "primary", onClick: submit, disabled: busy || !name.trim() }, busy ? "保存中…" : "保存"),
+      ]
+
+      return h(Modal, {
+        open: true,
+        onClose: () => { if (!busy) onClose() },
+        title: editing ? "编辑任务分类" : "新增任务分类",
+        closeLabel: "关闭",
+        className: "rcx-modal",
+        contentClassName: "rcx-modal-content",
+        footer,
+      },
+        h("div", { className: "rcx-form" },
+          h("label", { className: "rcx-field" },
+            h("span", { className: "rcx-label" }, "分类名称"),
+            h(Input, {
+              value: name,
+              onChange: event => { setName(event.target.value); setLocalError("") },
+              placeholder: "例如：代码改动",
+              autoFocus: true,
+            }),
+          ),
+          h("label", { className: "rcx-field" },
+            h("span", { className: "rcx-label" }, "分类说明 / 路由提示"),
+            h("textarea", {
+              className: "rcx-textarea",
+              value: description,
+              onChange: event => setDescription(event.target.value),
+              placeholder: "说明这类任务包含什么、与哪些分类同时加载",
+              rows: 4,
+            }),
+          ),
+          h("p", { className: "rcx-help" }, "分类名称和说明会写入 L0 底座里的「任务分类路由」，供主代理判断是否加载该分类。"),
+          localError ? h("p", { className: "rcx-error", role: "alert" }, localError) : null,
+          error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
+        ),
+      )
+    }
+
+    function MoveToL1Dialog({ dialog, categories, busy, error, onClose, onSubmit }) {
+      const rule = dialog.rule
+      const [categoryId, setCategoryId] = useState("")
+      const [localError, setLocalError] = useState("")
+      const hasCategories = categories.length > 0
+
+      function submit() {
+        if (!categoryId) { setLocalError("请选择要降级到的 L1 任务分类"); return }
+        setLocalError("")
+        onSubmit({ action: "rule.move", id: rule.id, level: "L1", categoryId })
+      }
+
+      const footer = [
+        h(Button, { key: "cancel", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "取消"),
+        h(Button, { key: "save", variant: "primary", onClick: submit, disabled: busy || !hasCategories || !categoryId }, busy ? "保存中…" : "确认降级"),
+      ]
+
+      return h(Modal, {
+        open: true,
+        onClose: () => { if (!busy) onClose() },
+        title: "降级为 L1 任务分类规则",
+        closeLabel: "关闭",
+        className: "rcx-modal",
+        contentClassName: "rcx-modal-content",
+        footer,
+      },
+        h("div", { className: "rcx-form" },
+          h("p", { className: "rcx-message" }, "降级后，本规则只在加载所选任务分类时生效。请选择一个具体的 L1 任务分类："),
+          h("p", { className: "rcx-cat-owner" }, "规则：" + rule.number + ". " + rule.title),
+          hasCategories
+            ? h("label", { className: "rcx-field" },
+                h("span", { className: "rcx-label" }, "目标 L1 任务分类"),
+                h("select", {
+                  className: "rcx-select",
+                  value: categoryId,
+                  onChange: event => { setCategoryId(event.target.value); setLocalError("") },
+                },
+                  h("option", { value: "" }, "请选择分类…"),
+                  categories.map(cat => h("option", { key: cat.id, value: cat.id }, cat.name)),
+                ),
+              )
+            : h("p", { className: "rcx-error", role: "alert" }, "还没有 L1 任务分类。请先到「L1 任务分类」页签新增一个分类，再来降级。"),
+          localError ? h("p", { className: "rcx-error", role: "alert" }, localError) : null,
+          error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
+        ),
+      )
+    }
+
+    function ConfirmDialog({ dialog, busy, error, onClose, onSubmit }) {
+      const footer = [
+        h(Button, { key: "cancel", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "取消"),
+        h(Button, { key: "save", variant: "primary", onClick: () => onSubmit(dialog.action), disabled: busy }, busy ? "处理中…" : dialog.confirmLabel),
+      ]
+      return h(Modal, {
+        open: true,
+        onClose: () => { if (!busy) onClose() },
+        title: dialog.title,
+        closeLabel: "关闭",
+        className: "rcx-modal",
+        contentClassName: "rcx-modal-content",
+        footer,
+      },
+        h("div", { className: "rcx-form" },
+          h("p", { className: "rcx-message" }, dialog.message),
+          error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
+        ),
+      )
+    }
+
+    function RuleContextSection() {
+      const [doc, setDoc] = useState(null)
+      const [paths, setPaths] = useState(null)
+      const [loading, setLoading] = useState(true)
+      const [loadError, setLoadError] = useState("")
+      const [error, setError] = useState("")
+      const [notice, setNotice] = useState("")
+      const [busy, setBusy] = useState(false)
+      const [tab, setTab] = useState("L0")
+      const [expanded, setExpanded] = useState(() => new Set())
+      const [dialog, setDialog] = useState(null)
+
+      const reload = useCallback(async () => {
+        setLoading(true)
+        setLoadError("")
+        try {
+          const payload = await apiRequest(null)
+          setDoc(payload.document)
+          setPaths(payload.paths)
+        } catch (err) {
+          setLoadError(err.message || String(err))
+        } finally {
+          setLoading(false)
+        }
+      }, [])
+
+      useEffect(() => { void reload() }, [reload])
+
+      const initializationPending = doc?.initialization?.status === "pending"
+      useEffect(() => {
+        if (!initializationPending) return undefined
+        const timer = setInterval(() => { void reload() }, 3000)
+        return () => clearInterval(timer)
+      }, [initializationPending, reload])
+
+      useEffect(() => {
+        if (!notice) return undefined
+        const timer = setTimeout(() => setNotice(""), 2500)
+        return () => clearTimeout(timer)
+      }, [notice])
+
+      async function submitAction(action) {
+        setBusy(true)
+        setError("")
+        setNotice("")
+        try {
+          const payload = await apiRequest(action)
+          setDoc(payload.document)
+          setPaths(payload.paths)
+          setDialog(null)
+          setNotice("已保存")
+        } catch (err) {
+          setError(err.message || String(err))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      function closeDialog() {
+        if (busy) return
+        setDialog(null)
+        setError("")
+      }
+
+      function openDialog(next) {
+        setError("")
+        setDialog(next)
+      }
+
+      function toggleExpanded(id) {
+        setExpanded(current => {
+          const next = new Set(current)
+          if (next.has(id)) next.delete(id)
+          else next.add(id)
+          return next
+        })
+      }
+
+      if (loading && !doc) {
+        return h("div", { className: "rcx-section" },
+          h("h2", { className: "rcx-heading" }, "规则管理"),
+          h("p", { className: "rcx-intro" }, "加载中…"),
+        )
+      }
+      if (loadError && !doc) {
+        return h("div", { className: "rcx-section" },
+          h("h2", { className: "rcx-heading" }, "规则管理"),
+          h("p", { className: "rcx-error", role: "alert" }, "加载规则数据失败：" + loadError),
+          h("div", null, h(Button, { variant: "primary", size: "sm", onClick: () => { void reload() } }, "重试")),
+        )
+      }
+      if (!doc) return null
+
+      const rules = Array.isArray(doc.rules) ? doc.rules : []
+      const categories = Array.isArray(doc.categories) ? doc.categories : []
+      const l0 = orderRules(rules.filter(rule => rule.level === "L0"))
+      const l1 = rules.filter(rule => rule.level === "L1")
+
+      function openRuleEditor(mode, rule, level, categoryId) {
+        openDialog({ kind: "rule", mode, rule, level, categoryId })
+      }
+
+      function openRuleAdd(level, categoryId) {
+        openDialog({ kind: "rule", mode: "add", level, categoryId })
+      }
+
+      function renderRule(rule) {
+        const isOpen = expanded.has(rule.id)
+        const isL0 = rule.level === "L0"
+        const actions = [
+          h(Button, { key: "edit", size: "sm", variant: "ghost", "aria-label": "编辑规则 " + rule.title, onClick: () => openRuleEditor("edit", rule, rule.level, rule.categoryId) }, "编辑"),
+        ]
+        if (isL0) {
+          actions.push(h(Button, {
+            key: "demote",
+            size: "sm",
+            variant: "ghost",
+            onClick: () => openDialog({ kind: "move-to-l1", rule }),
+          }, "降级到 L1"))
+        } else {
+          actions.push(h(Button, {
+            key: "promote",
+            size: "sm",
+            variant: "ghost",
+            onClick: () => openDialog({
+              kind: "confirm",
+              title: "提升为 L0 规则底座",
+              message: "提升后，此规则将进入每次会话都会自动加载的 L0 规则底座。标题、正文和编号不变。确认提升吗？",
+              confirmLabel: "确认提升",
+              action: { action: "rule.move", id: rule.id, level: "L0" },
+            }),
+          }, "提升到 L0"))
+        }
+        actions.push(h(Button, {
+          key: "delete",
+          size: "sm",
+          variant: "ghost",
+          "aria-label": "删除规则 " + rule.title,
+          onClick: () => openDialog({
+            kind: "confirm",
+            title: "删除规则",
+            message: "确定删除规则「" + rule.number + ". " + rule.title + "」吗？" + (isL0 ? "删除后它将不再出现在每次会话加载的 L0 底座中。" : "删除后它将从所属的 L1 任务分类中移除。") + "此操作不可恢复。",
+            confirmLabel: "确认删除",
+            action: { action: "rule.delete", id: rule.id },
+          }),
+        }, "删除"))
+        return h("div", { className: "rcx-rule", key: rule.id },
+          h("div", { className: "rcx-rule-head" },
+            h("button", {
+              type: "button",
+              className: "rcx-rule-toggle",
+              "aria-expanded": isOpen,
+              onClick: () => toggleExpanded(rule.id),
+            },
+              h("span", { className: "rcx-num" }, String(rule.number) + "."),
+              h("span", { className: "rcx-rule-title" }, rule.title),
+              h("span", { className: "rcx-chevron" }, isOpen ? "收起" : "展开"),
+            ),
+            h("div", { className: "rcx-rule-actions" }, actions),
+          ),
+          isOpen ? h("pre", { className: "rcx-content" }, rule.content) : null,
+        )
+      }
+
+      function renderL0() {
+        return h("div", { className: "rcx-panel", role: "tabpanel", "aria-label": "L0 规则底座" },
+          h("div", { className: "rcx-toolbar" },
+            h("p", { className: "rcx-hint" }, "以下规则每次会话自动加载。"),
+            h(Button, { variant: "primary", size: "sm", onClick: () => openRuleAdd("L0", null) }, "新增 L0 规则"),
+          ),
+          l0.length > 0
+            ? h("div", { className: "rcx-card" }, l0.map(renderRule))
+            : h("p", { className: "rcx-empty" }, "L0 规则底座为空。"),
+        )
+      }
+
+      function renderL1() {
+        return h("div", { className: "rcx-panel", role: "tabpanel", "aria-label": "L1 任务分类" },
+          h("div", { className: "rcx-toolbar" },
+            h("p", { className: "rcx-hint" }, "L1 规则按任务分类按需加载。分类名称与说明会写入 L0 底座的「任务分类路由」。"),
+            h(Button, { variant: "primary", size: "sm", onClick: () => openDialog({ kind: "category", mode: "add" }) }, "新增任务分类"),
+          ),
+          categories.length === 0
+            ? h("p", { className: "rcx-empty" }, "还没有 L1 任务分类。点击「新增任务分类」开始。")
+            : categories.map(cat => {
+                const own = orderRules(l1.filter(rule => rule.categoryId === cat.id))
+                return h("div", { className: "rcx-card", key: cat.id },
+                  h("div", { className: "rcx-card-head" },
+                    h("h3", { className: "rcx-cat-title" }, cat.name, h("span", { className: "rcx-count" }, own.length + " 条")),
+                    cat.description ? h("p", { className: "rcx-desc" }, cat.description) : h("p", { className: "rcx-desc" }, "未填写分类说明。"),
+                    h("div", { className: "rcx-cat-actions" },
+                      h(Button, { size: "sm", variant: "ghost", onClick: () => openRuleAdd("L1", cat.id) }, "新增规则"),
+                      h(Button, { size: "sm", variant: "ghost", onClick: () => openDialog({ kind: "category", mode: "edit", category: cat }) }, "编辑分类"),
+                      h(Button, { size: "sm", variant: "ghost", onClick: () => openDialog({
+                        kind: "confirm",
+                        title: "删除任务分类",
+                        message: "确定删除任务分类「" + cat.name + "」吗？分类下的 " + own.length + " 条 L1 规则会一并删除。此操作不可恢复。",
+                        confirmLabel: "确认删除",
+                        action: { action: "category.delete", id: cat.id },
+                      }) }, "删除分类"),
+                    ),
+                  ),
+                  own.length > 0 ? own.map(renderRule) : h("p", { className: "rcx-empty" }, "该分类还没有规则。"),
+                )
+              }),
+        )
+      }
+
+      let activeDialog = null
+      if (dialog) {
+        const common = { busy, error, onClose: closeDialog, onSubmit: submitAction }
+        if (dialog.kind === "rule") activeDialog = h(RuleEditorDialog, { ...common, dialog, categories, key: "rule-" + (dialog.rule ? dialog.rule.id : "new") })
+        else if (dialog.kind === "category") activeDialog = h(CategoryEditorDialog, { ...common, dialog, key: "category-" + (dialog.category ? dialog.category.id : "new") })
+        else if (dialog.kind === "move-to-l1") activeDialog = h(MoveToL1Dialog, { ...common, dialog, categories, key: "move-" + dialog.rule.id })
+        else if (dialog.kind === "confirm") activeDialog = h(ConfirmDialog, { ...common, dialog, key: "confirm-" + (dialog.action && dialog.action.action) + "-" + (dialog.action && dialog.action.id) })
+      }
+
+      return h(React.Fragment, null,
+        h("div", { className: "rcx-section" },
+          h("h2", { className: "rcx-heading" }, "规则管理"),
+          h("p", { className: "rcx-intro" }, "每次会话自动加载 L0 规则底座。L1 的任务分类规则不预载：主代理判断任务类型后，按底座的「任务分类路由」调用 rule_context_load 按需加载。"),
+          initializationPending ? h("p", { className: "rcx-intro", role: "status" }, "首次初始化正在进行：原 AGENTS.md 已备份并临时整份保留为一条 L0，自动分类会话正在运行；提交后本页会自动刷新。") : null,
+          doc.initialization?.status === "fallback" ? h("p", { className: "rcx-error", role: "alert" }, "自动分类会话未成功启动，已保留整份旧规则为一条 L0 兜底规则；你可以在本页手工分级分类。") : null,
+          h("div", { className: "rcx-stats" },
+            h("span", null, "L0 规则底座 " + l0.length + " 条"),
+            h("span", null, "L1 任务分类 " + categories.length + " 个"),
+            h("span", null, "L1 规则 " + l1.length + " 条"),
+            notice ? h("span", { className: "rcx-notice", role: "status" }, notice) : null,
+          ),
+          h("div", { className: "rcx-tabs", role: "tablist", "aria-label": "规则分级" },
+            h("button", { type: "button", role: "tab", "aria-selected": tab === "L0", "data-active": tab === "L0", className: "rcx-tab", onClick: () => setTab("L0") }, "L0 规则底座"),
+            h("button", { type: "button", role: "tab", "aria-selected": tab === "L1", "data-active": tab === "L1", className: "rcx-tab", onClick: () => setTab("L1") }, "L1 任务分类"),
+          ),
+          loadError ? h("p", { className: "rcx-error", role: "alert" }, loadError) : null,
+          tab === "L0" ? renderL0() : renderL1(),
+          h("p", { className: "rcx-footer-note" },
+            "保存后立即写入规则数据与 L0 底座文件，对之后的请求和会话生效；当前已加载的上下文不会回溯改变。",
+            paths ? " 数据：" + paths.data + "；底座：" + paths.agents : "",
+          ),
+        ),
+        activeDialog,
+      )
+    }
+
+    function apply(ctx) {
+      if (typeof document !== "undefined" && !document.getElementById("dsh-rule-context-style")) {
+        const style = document.createElement("style")
+        style.id = "dsh-rule-context-style"
+        style.textContent = CSS
+        document.head.appendChild(style)
+      }
+      ctx.slots.inject("settings.section", () => ctx.slots.register({
+        name: "settings.section",
+        id: "rule-context",
+        order: 25,
+        label: () => "规则管理",
+      }, RuleContextSection))
+    }
+
+    const inject = ["slots"]
+    exports.apply = apply
+    exports.inject = inject
+    return module.exports
+  },
+})

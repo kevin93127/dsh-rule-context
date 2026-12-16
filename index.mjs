@@ -1,0 +1,687 @@
+/**
+ * rule-context: L0 规则底座（$DSH_HOME/AGENTS.md 的自动生成器）+ L1 按需规则加载工具 + 规则管理 API。
+ *
+ * 单一数据源是 $DSH_HOME/rules/rules.json。本插件只负责维护该文件、生成 L0 底座与响应设置页请求。
+ */
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+export const name = 'rule-context'
+export const inject = ['tools', 'webServer', 'sessionController']
+
+const API_PATH = '/api/rule-context'
+const MAX_BODY = 4 * 1024 * 1024
+const GENERATED_NOTICE = '<!-- 本文件由 DSH 规则管理插件（rule-context）依据 rules/rules.json 自动生成；请勿手工编辑，改动会被下次保存覆盖。 -->'
+const LEGACY_RULE_TITLE = '原有规则（自动导入）'
+let hostContext = null
+let initializing = null
+
+function dshHome() {
+  return process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
+}
+
+function rulePaths() {
+  const home = dshHome()
+  return {
+    data: join(home, 'rules', 'rules.json'),
+    agents: join(home, 'AGENTS.md'),
+    initState: join(home, 'rules', '.initialization.json'),
+  }
+}
+
+function oneLine(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+function ruleSort(a, b) {
+  return (a.number ?? Number.MAX_SAFE_INTEGER) - (b.number ?? Number.MAX_SAFE_INTEGER)
+    || String(a.title).localeCompare(String(b.title), 'zh-Hans-CN')
+}
+
+/** 把规则数据编译为每次会话自动加载的 L0 底座文件。导出供测试与自检使用。 */
+export function compileAgents(doc) {
+  const rules = Array.isArray(doc.rules) ? doc.rules : []
+  const cats = Array.isArray(doc.categories) ? doc.categories : []
+  const l0 = rules.filter(rule => rule.level === 'L0').slice().sort(ruleSort)
+  const lines = [
+    GENERATED_NOTICE,
+    '',
+    '# 用户全局任务准则 · L0 规则底座',
+    '',
+    '本文件在每次会话自动加载。L1 任务分类规则不在本文件中：完成初步任务判断后，从下方「任务分类路由」选择命中的分类，并调用 `rule_context_load` 工具加载对应规则；可同时加载多个分类。',
+    '',
+    '未命中任何分类时，仅遵守本底座；不要一次加载全部 L1。',
+  ]
+  for (const rule of l0) {
+    lines.push('', `## ${rule.number}. ${rule.title}`, '', String(rule.content ?? '').trim())
+  }
+  lines.push('', '## 任务分类路由（L1 · 按需加载）', '')
+  if (cats.length === 0) {
+    lines.push('当前没有配置 L1 任务分类；只按 L0 底座执行。')
+  } else {
+    lines.push('先判断本次任务类型。命中分类后，调用 `rule_context_load` 工具并传入对应的分类 id。')
+    lines.push('')
+    for (const cat of cats) {
+      lines.push(`- \`${cat.id}\` **${cat.name}**：${oneLine(cat.description)}`)
+    }
+    lines.push('')
+    lines.push('可以多选并多次调用，例如改前端页面时加载 `code-change` 与 `frontend`，SQL 慢查询排查时加载 `troubleshooting` 与 `sql-optimization`。只加载与本次任务相关的分类；任务范围变化时再补载。')
+    const first = cats.find(cat => rules.some(rule => rule.level === 'L1' && rule.categoryId === cat.id)) || cats[0]
+    lines.push('', `调用示例：\`rule_context_load({ "categories": ["${first.id}"] })\``)
+  }
+  return lines.join('\n').trimEnd() + '\n'
+}
+
+/** 把选中的 L1 分类规则渲染成返回文本。 */
+export function loadRulesText(doc, categoryIds) {
+  const ids = Array.isArray(categoryIds) ? categoryIds.filter(id => typeof id === 'string' && id.trim() !== '').map(id => id.trim()) : []
+  const wanted = [...new Set(ids)]
+  const cats = Array.isArray(doc.categories) ? doc.categories : []
+  const rules = Array.isArray(doc.rules) ? doc.rules : []
+  const byId = new Map(cats.map(cat => [cat.id, cat]))
+  const missing = wanted.filter(id => !byId.has(id))
+  const selected = wanted.filter(id => byId.has(id)).map(id => byId.get(id))
+  if (selected.length === 0) {
+    const available = cats.map(cat => `${cat.id}（${cat.name}）`).join('、') || '当前没有配置 L1 分类'
+    const prefix = missing.length > 0 ? `没有找到任务分类：${missing.join('、')}。` : ''
+    return `${prefix}可加载的分类：${available}。未加载任何 L1 规则，仅遵守 L0 底座。`
+  }
+  const lines = [
+    '# L1 任务分类规则（按需加载）',
+    '',
+    '以下为本次按需加载的 L1 规则。L0 规则底座仍然生效；未加载的分类规则不适用。',
+  ]
+  if (missing.length > 0) lines.push('', `注意：没有找到这些分类：${missing.join('、')}（已忽略）。`)
+  let count = 0
+  for (const cat of selected) {
+    const own = rules.filter(rule => rule.level === 'L1' && rule.categoryId === cat.id).slice().sort(ruleSort)
+    lines.push('', `## 任务分类：${cat.name}（${cat.id}）`)
+    if (oneLine(cat.description)) lines.push('', `分类说明：${oneLine(cat.description)}`)
+    for (const rule of own) {
+      lines.push('', `### ${rule.number}. ${rule.title}`, '', String(rule.content ?? '').trim())
+      count += 1
+    }
+    if (own.length === 0) lines.push('', '（该分类当前没有规则）')
+  }
+  lines.push('', `—— 已加载 ${selected.length} 个分类，共 ${count} 条 L1 规则 ——`)
+  return lines.join('\n')
+}
+
+function fail(message, status = 400) {
+  const error = new Error(message)
+  error.status = status
+  throw error
+}
+
+function cleanRequired(value, label) {
+  if (typeof value !== 'string') fail(`${label}必须是文本`)
+  const text = value.replaceAll('\r\n', '\n').trim()
+  if (text === '') fail(`${label}不能为空`)
+  return text
+}
+
+function cleanOptional(value, label) {
+  if (value === undefined || value === null) return ''
+  if (typeof value !== 'string') fail(`${label}必须是文本`)
+  return value.replaceAll('\r\n', '\n').trim()
+}
+
+function findRuleIndex(doc, id) {
+  const index = Array.isArray(doc.rules) ? doc.rules.findIndex(rule => rule.id === id) : -1
+  if (index < 0) fail('未找到该规则', 404)
+  return index
+}
+
+/** 纯函数：对文档副本应用设置页的写操作，并返回新文档。 */
+export function applyAction(doc, action) {
+  if (!action || typeof action !== 'object' || Array.isArray(action)) fail('请求体必须是 JSON 对象')
+  const next = structuredClone(doc)
+  if (!Array.isArray(next.rules)) next.rules = []
+  if (!Array.isArray(next.categories)) next.categories = []
+  const now = new Date().toISOString()
+
+  switch (action.action) {
+    case 'category.add': {
+      const categoryName = cleanRequired(action.name, '分类名称')
+      if (next.categories.some(cat => cat.name === categoryName)) fail('已有同名分类')
+      next.categories.push({
+        id: `category-${randomUUID().slice(0, 8)}`,
+        name: categoryName,
+        description: cleanOptional(action.description, '分类说明'),
+      })
+      break
+    }
+    case 'category.update': {
+      const cat = next.categories.find(item => item.id === action.id)
+      if (!cat) fail('未找到该分类', 404)
+      const categoryName = cleanRequired(action.name, '分类名称')
+      if (next.categories.some(item => item.id !== cat.id && item.name === categoryName)) fail('已有同名分类')
+      cat.name = categoryName
+      cat.description = cleanOptional(action.description, '分类说明')
+      break
+    }
+    case 'category.delete': {
+      const cat = next.categories.find(item => item.id === action.id)
+      if (!cat) fail('未找到该分类', 404)
+      next.categories = next.categories.filter(item => item.id !== cat.id)
+      next.rules = next.rules.filter(rule => !(rule.level === 'L1' && rule.categoryId === cat.id))
+      break
+    }
+    case 'rule.add': {
+      const level = action.level
+      if (level !== 'L0' && level !== 'L1') fail('规则分级只能是 L0 或 L1')
+      const title = cleanRequired(action.title, '规则标题')
+      const content = cleanRequired(action.content, '规则内容')
+      let categoryId = null
+      if (level === 'L1') {
+        if (typeof action.categoryId !== 'string' || !next.categories.some(cat => cat.id === action.categoryId)) fail('L1 规则必须选择有效的任务分类')
+        categoryId = action.categoryId
+      }
+      const number = Number.isInteger(next.nextNumber)
+        ? next.nextNumber
+        : Math.max(0, ...next.rules.map(rule => Number(rule.number) || 0)) + 1
+      next.rules.push({
+        id: `rule-${randomUUID()}`,
+        number,
+        title,
+        content,
+        level,
+        categoryId,
+        createdAt: now,
+        updatedAt: now,
+      })
+      next.nextNumber = number + 1
+      break
+    }
+    case 'rule.update': {
+      const index = findRuleIndex(next, action.id)
+      next.rules[index].title = cleanRequired(action.title, '规则标题')
+      next.rules[index].content = cleanRequired(action.content, '规则内容')
+      next.rules[index].updatedAt = now
+      break
+    }
+    case 'rule.delete': {
+      const index = findRuleIndex(next, action.id)
+      next.rules.splice(index, 1)
+      break
+    }
+    case 'rule.move': {
+      const index = findRuleIndex(next, action.id)
+      const rule = next.rules[index]
+      if (action.level !== 'L0' && action.level !== 'L1') fail('规则分级只能是 L0 或 L1')
+      if (action.level === 'L1') {
+        if (typeof action.categoryId !== 'string' || !next.categories.some(cat => cat.id === action.categoryId)) fail('降级为 L1 必须选择有效的任务分类')
+        rule.level = 'L1'
+        rule.categoryId = action.categoryId
+      } else {
+        rule.level = 'L0'
+        rule.categoryId = null
+      }
+      rule.updatedAt = now
+      break
+    }
+    default:
+      fail('未知操作')
+  }
+
+  next.revision = (Number.isFinite(next.revision) ? next.revision : 0) + 1
+  next.updatedAt = now
+  return next
+}
+
+/**
+ * 把旧 AGENTS.md 切成互不重叠的文本块。优先按出现次数最多的标题层级切，
+ * 这样普通 Markdown 文档不要求一定使用二级标题。
+ */
+export function splitLegacyRules(source) {
+  const text = String(source ?? '').replaceAll('\r\n', '\n').trim()
+  if (text === '') return []
+  const lines = text.split('\n')
+  const headings = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const matched = /^(#{1,6})[ \t]+(.+?)[ \t]*$/.exec(lines[index])
+    if (matched) headings.push({ index, level: matched[1].length, title: matched[2].trim() })
+  }
+  if (headings.length === 0) return [{ id: 'block-1', title: '原有规则', content: text }]
+
+  const counts = new Map()
+  for (const item of headings) counts.set(item.level, (counts.get(item.level) ?? 0) + 1)
+  const boundaryLevel = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0] - b[0])[0][0]
+  const boundaries = headings.filter(item => item.level === boundaryLevel)
+  const blocks = []
+  const prefaceEnd = boundaries[0].index
+  const preface = lines.slice(0, prefaceEnd).join('\n').trim()
+  if (preface !== '') {
+    const first = headings.find(item => item.index < prefaceEnd)
+    const prefaceBody = first ? lines.slice(first.index + 1, prefaceEnd).join('\n').trim() : preface
+    if (prefaceBody !== '') blocks.push({ id: `block-${blocks.length + 1}`, title: first?.title ?? '文档说明', content: prefaceBody })
+  }
+  for (let i = 0; i < boundaries.length; i += 1) {
+    const heading = boundaries[i]
+    const end = boundaries[i + 1]?.index ?? lines.length
+    const content = lines.slice(heading.index + 1, end).join('\n').trim()
+    if (content === '') continue
+    blocks.push({ id: `block-${blocks.length + 1}`, title: heading.title, content })
+  }
+  return blocks.length > 0 ? blocks : [{ id: 'block-1', title: '原有规则', content: text }]
+}
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+async function readInitState() {
+  try {
+    const state = JSON.parse(await readFile(rulePaths().initState, 'utf8'))
+    if (!isRecord(state) || !Array.isArray(state.blocks)) return null
+    return state
+  } catch {
+    return null
+  }
+}
+
+async function markInitializationFallback(reason) {
+  try {
+    const { data } = rulePaths()
+    const doc = JSON.parse(await readFile(data, 'utf8'))
+    if (doc.initialization?.status !== 'pending') return
+    doc.initialization = {
+      ...doc.initialization,
+      status: 'fallback',
+      failedAt: new Date().toISOString(),
+      message: String(reason ?? '').slice(0, 500),
+    }
+    await writeAtomic(data, JsonText(doc))
+  } catch { /* 失败标记只做诊断，不阻断底座可用 */ }
+}
+
+async function startClassificationSession(state, ctx) {
+  try {
+    if (typeof ctx?.sessionController?.create !== 'function' || typeof ctx?.sessionController?.prompt !== 'function') {
+      throw new Error('sessionController 服务不可用')
+    }
+    const created = await ctx.sessionController.create({ cwd: dshHome() })
+    const sessionId = created?.sessionId
+    if (typeof sessionId !== 'string' || sessionId === '') throw new Error('创建分类会话未返回 sessionId')
+    state.sessionId = sessionId
+    await writeAtomic(rulePaths().initState, JsonText(state))
+    try { await ctx.sessionController.rename({ sessionId, title: '规则初始化 · 自动分级分类' }) } catch (error) {
+      ctx.logger?.warn?.(`rule-context: 分类会话重命名失败：${error?.message ?? error}`)
+    }
+    const text = [
+      '你收到一条由 rule-context 插件发起的「首次规则初始化」自动分类任务。',
+      '',
+      '用户本地的旧 $DSH_HOME/AGENTS.md 已经备份，并先作为一条兜底的 L0 规则临时导入；当前规则管理功能可用。',
+      `待分类的规则块保存在：${rulePaths().initState}`,
+      '请先用 read 工具完整读取该 JSON 中的 blocks。然后把每个 block 分配为 L0 底座或 L1 任务分类：',
+      '- L0：适用于所有对话的通用基础规则；',
+      '- L1：仅在对应任务类型下才有意义的专门规则，必须同时指定一个 categoryId。',
+      '可以新建多个任务分类（id 使用小写字母、数字和连字符，例如 code-change、troubleshooting、sql-optimization 等）。保留原规则的核心含义，不要改写规则正文；title 可以仅做简短标题修正。必须为每个 blockId 给出一条 assignment，且不能遗漏。',
+      '',
+      '完成后必须调用工具 rule_context_init_submit，参数结构：',
+      '{"categories":[{"id":"code-change","name":"代码改动","description":"分类说明"}],"assignments":[{"blockId":"block-1","level":"L0"},{"blockId":"block-2","level":"L1","categoryId":"code-change","title":"可选标题修正"}]}',
+      '提交工具会以原 block 内容写入最终规则并清理兜底规则；在提交前不要调用其他写操作，也不要修改任何文件。',
+    ].join('\n')
+    await ctx.sessionController.prompt({
+      sessionId,
+      requestId: `rule-context-init-${randomUUID()}`,
+      mode: 'queue',
+      content: [{ type: 'text', text }],
+    })
+    ctx.logger?.info?.(`rule-context: 已创建首次规则分类会话 ${sessionId}`)
+  } catch (error) {
+    ctx?.logger?.warn?.(`rule-context: 自动分类会话启动失败：${error?.message ?? error}`)
+    await markInitializationFallback(error?.message ?? error)
+  }
+}
+
+async function initializeStore() {
+  const { data, agents, initState } = rulePaths()
+  let source = ''
+  try { source = (await readFile(agents, 'utf8')).trim() } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  const now = new Date().toISOString()
+  let doc
+  let blocks = []
+  if (source === '') {
+    doc = { version: 1, revision: 0, updatedAt: now, categories: [], rules: [] }
+  } else {
+    const backup = join(dshHome(), 'rules', 'backup', `AGENTS-${now.replaceAll(':', '-').replaceAll('.', '-')}.md`)
+    await writeAtomic(backup, source)
+    blocks = splitLegacyRules(source)
+    doc = {
+      version: 1,
+      revision: 0,
+      updatedAt: now,
+      categories: [],
+      rules: [{
+        id: `rule-${randomUUID()}`,
+        number: 1,
+        title: LEGACY_RULE_TITLE,
+        content: source,
+        level: 'L0',
+        categoryId: null,
+        createdAt: now,
+        updatedAt: now,
+      }],
+      initialization: { status: 'pending', startedAt: now },
+    }
+  }
+  await writeAtomic(data, JsonText(doc))
+  await writeAtomic(agents, compileAgents(doc))
+  if (blocks.length > 0) {
+    const state = { version: 1, status: 'pending', startedAt: now, baseRevision: doc.revision, blocks }
+    await writeAtomic(initState, JsonText(state))
+    if (hostContext) void startClassificationSession(state, hostContext)
+  }
+  return doc
+}
+
+/** 纯函数：校验分类会话提交，并用原始 block 正文生成最终规则文档。 */
+export function applyInitializationSubmission(doc, state, payload) {
+  if (doc?.initialization?.status !== 'pending') fail('没有待完成的自动分类初始化', 409)
+  if (Number.isInteger(state?.baseRevision) && doc.revision !== state.baseRevision) fail('规则已被手动修改，已放弃自动分类覆盖', 409)
+  if (!isRecord(payload) || !Array.isArray(payload.categories) || !Array.isArray(payload.assignments)) fail('提交必须包含 categories 与 assignments 数组')
+  const categories = []
+  const catIds = new Set()
+  const catNames = new Set()
+  for (const item of payload.categories) {
+    if (!isRecord(item)) fail('分类项必须是对象')
+    const id = cleanRequired(item.id, '分类 id')
+    if (!/^[a-z][a-z0-9-]{0,47}$/.test(id)) fail('分类 id 只能使用小写字母、数字和连字符，且以字母开头')
+    if (catIds.has(id)) fail(`分类 id 重复：${id}`)
+    const catName = cleanRequired(item.name, '分类名称')
+    if (catNames.has(catName)) fail(`分类名称重复：${catName}`)
+    catIds.add(id)
+    catNames.add(catName)
+    categories.push({ id, name: catName, description: cleanOptional(item.description, '分类说明') })
+  }
+  if (!Array.isArray(state.blocks) || state.blocks.length === 0) fail('缺少待分类的规则块', 500)
+  const blocks = new Map(state.blocks.map(block => [block.id, block]))
+  const seen = new Set()
+  const rules = []
+  const now = new Date().toISOString()
+  for (const item of payload.assignments) {
+    if (!isRecord(item)) fail('assignment 必须是对象')
+    const blockId = cleanRequired(item.blockId, 'blockId')
+    const block = blocks.get(blockId)
+    if (!block) fail(`未知 blockId：${blockId}`)
+    if (seen.has(blockId)) fail(`blockId 重复：${blockId}`)
+    seen.add(blockId)
+    const level = item.level
+    if (level !== 'L0' && level !== 'L1') fail(`block ${blockId} 的 level 必须是 L0 或 L1`)
+    let categoryId = null
+    if (level === 'L1') {
+      if (typeof item.categoryId !== 'string' || !catIds.has(item.categoryId)) fail(`block ${blockId} 的 L1 分类不存在`)
+      categoryId = item.categoryId
+    }
+    const title = cleanOptional(item.title, '规则标题') || block.title || '未命名规则'
+    const content = cleanRequired(block.content, '规则块正文')
+    rules.push({
+      id: `rule-${randomUUID()}`,
+      number: rules.length + 1,
+      title,
+      content,
+      level,
+      categoryId,
+      createdAt: now,
+      updatedAt: now,
+    })
+  }
+  if (seen.size !== blocks.size) {
+    const missing = [...blocks.keys()].filter(id => !seen.has(id))
+    fail(`存在未指派的规则块：${missing.join('、')}`)
+  }
+  const next = structuredClone(doc)
+  next.categories = categories
+  next.rules = rules
+  next.nextNumber = rules.length + 1
+  next.revision = (Number.isFinite(doc.revision) ? doc.revision : 0) + 1
+  next.updatedAt = now
+  next.initialization = { ...doc.initialization, status: 'done', completedAt: now, method: 'ai' }
+  return next
+}
+
+export function createInitSubmitTool() {
+  return {
+    name: 'rule_context_init_submit',
+    description: '首次加载 rule-context 时，自动分类会话用它提交规则块分类结果。只能在该初始化会话中调用，且必须覆盖全部 blockId。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        categories: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'string' },
+              name: { type: 'string' },
+              description: { type: 'string' },
+            },
+            required: ['id', 'name'],
+          },
+        },
+        assignments: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              blockId: { type: 'string' },
+              level: { type: 'string', enum: ['L0', 'L1'] },
+              categoryId: { type: 'string' },
+              title: { type: 'string' },
+            },
+            required: ['blockId', 'level'],
+          },
+        },
+      },
+      required: ['categories', 'assignments'],
+    },
+    output: {
+      schema: { type: 'string' },
+      render(_args, value) {
+        return [{ type: 'text', text: String(value ?? '') }]
+      },
+    },
+    async execute(args, exec) {
+      const state = await readInitState()
+      if (!state) fail('当前没有待提交的规则初始化分类', 404)
+      const doc = await readStore()
+      if (doc.initialization?.status !== 'pending') fail('当前没有待完成的规则初始化分类', 409)
+      if (state.sessionId && exec?.agent?.id && state.sessionId !== exec.agent.id) fail('只有规则初始化分类会话可以提交', 403)
+      const next = applyInitializationSubmission(doc, state, args)
+      await saveStore(next)
+      await unlink(rulePaths().initState).catch(() => {})
+      const l0 = next.rules.filter(rule => rule.level === 'L0').length
+      const l1 = next.rules.filter(rule => rule.level === 'L1').length
+      return `规则初始化完成：L0 ${l0} 条，L1 ${l1} 条，任务分类 ${next.categories.length} 个。`
+    },
+  }
+}
+
+export async function readStore() {
+  const { data } = rulePaths()
+  let text
+  try {
+    text = await readFile(data, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      if (!initializing) {
+        initializing = initializeStore().finally(() => { initializing = null })
+      }
+      return await initializing
+    }
+    fail(`无法读取规则数据 ${data}：${error?.message ?? error}`, 500)
+  }
+  let doc
+  try {
+    doc = JSON.parse(text)
+  } catch (error) {
+    fail(`规则数据不是有效 JSON：${error?.message ?? error}`, 500)
+  }
+  if (!doc || typeof doc !== 'object' || !Array.isArray(doc.rules) || !Array.isArray(doc.categories)) fail('规则数据缺少 rules / categories', 500)
+  return doc
+}
+
+async function writeAtomic(path, text) {
+  await mkdir(dirname(path), { recursive: true })
+  const temp = `${path}.${process.pid}.${Date.now()}.tmp`
+  await writeFile(temp, text, 'utf8')
+  await rename(temp, path)
+}
+
+export async function saveStore(doc) {
+  const { data, agents } = rulePaths()
+  await writeAtomic(data, JsonText(doc))
+  await writeAtomic(agents, compileAgents(doc))
+}
+
+function JsonText(doc) {
+  return JSON.stringify(doc, null, 2) + '\n'
+}
+
+async function syncAgents(doc) {
+  const { agents } = rulePaths()
+  let current = null
+  try { current = await readFile(agents, 'utf8') } catch { /* 首次生成允许文件不存在 */ }
+  const generated = compileAgents(doc)
+  if (current !== generated) await writeAtomic(agents, generated)
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    req.on('data', chunk => {
+      size += chunk.length
+      if (size > MAX_BODY) {
+        reject(fail('请求体过大', 413))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        const raw = Buffer.concat(chunks).toString('utf8')
+        resolve(raw.trim() === '' ? {} : JSON.parse(raw))
+      } catch (error) {
+        reject(fail(`请求体不是有效 JSON：${error?.message ?? error}`, 400))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+function sendJson(res, status, payload) {
+  if (res.headersSent) return
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('cache-control', 'no-store')
+  res.setHeader('x-content-type-options', 'nosniff')
+  res.end(JSON.stringify(payload))
+}
+
+function sameOrigin(req) {
+  const origin = req.headers.origin
+  if (!origin) return true
+  try { return new URL(origin).host === req.headers.host } catch { return false }
+}
+
+async function handleRequest(ctx, req, res) {
+  try {
+    if (!sameOrigin(req)) return sendJson(res, 403, { error: '跨源请求被拒绝' })
+    if (req.method === 'GET') {
+      const doc = await readStore()
+      const paths = rulePaths()
+      return sendJson(res, 200, { document: doc, paths: { data: paths.data, agents: paths.agents } })
+    }
+    if (req.method === 'POST') {
+      const contentType = String(req.headers['content-type'] ?? '').toLowerCase()
+      if (!contentType.startsWith('application/json')) return sendJson(res, 415, { error: 'Content-Type 必须为 application/json' })
+      const action = await readJsonBody(req)
+      const current = await readStore()
+      const next = applyAction(current, action)
+      await saveStore(next)
+      const paths = rulePaths()
+      return sendJson(res, 200, { document: next, paths: { data: paths.data, agents: paths.agents } })
+    }
+    res.setHeader('allow', 'GET, POST')
+    return sendJson(res, 405, { error: 'Method Not Allowed' })
+  } catch (error) {
+    const status = Number.isInteger(error?.status) ? error.status : 500
+    if (status === 500) ctx?.logger?.warn?.(`rule-context: ${error?.message ?? error}`)
+    if (!res.headersSent) sendJson(res, status, { error: error?.message ?? '服务器内部错误' })
+    else if (!res.writableEnded) res.end()
+  }
+}
+
+export function createLoadTool() {
+  return {
+    name: 'rule_context_load',
+    description: '按任务分类按需加载用户级 L1 规则。先阅读 AGENTS.md 底座的「任务分类路由（L1）」，将命中的分类 id 传入 categories；可一次传多个相关分类。L0 底座已自动加载，不要用它读取 L0。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        categories: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string' },
+          description: 'AGENTS.md 路由中列出的任务分类 id；例如 ["code-change", "frontend"]。',
+        },
+      },
+      required: ['categories'],
+    },
+    output: {
+      schema: { type: 'string' },
+      render(_args, value) {
+        return [{ type: 'text', text: String(value ?? '') }]
+      },
+    },
+    async execute(args) {
+      const doc = await readStore()
+      return loadRulesText(doc, Array.isArray(args?.categories) ? args.categories : [])
+    },
+  }
+}
+
+export function apply(ctx) {
+  hostContext = ctx
+  ctx.logger?.info?.('rule-context: L0 底座 + L1 按需规则加载')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: API_PATH,
+    handler: (req, res) => handleRequest(ctx, req, res),
+  }), `rule-context: ${API_PATH}`)
+  ctx.tools.register(createLoadTool())
+  ctx.tools.register(createInitSubmitTool())
+  void syncAgentsAfterStart(ctx)
+}
+
+async function syncAgentsAfterStart(ctx) {
+  try {
+    const doc = await readStore()
+    await syncAgents(doc)
+  } catch (error) {
+    ctx.logger?.warn?.(`rule-context: 初始化底座失败：${error?.message ?? error}`)
+  }
+}
+
+export const __testing = {
+  compileAgents,
+  loadRulesText,
+  applyAction,
+  rulePaths,
+  API_PATH,
+  splitLegacyRules,
+  applyInitializationSubmission,
+  createInitSubmitTool,
+  initializeStore,
+}

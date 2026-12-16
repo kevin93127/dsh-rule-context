@@ -1,0 +1,4 @@
+# dsh-rule-context 组合包层：插入规则管理插件（宿主工具 + 设置页「规则管理」）。
+- insert:
+    - id: rule-context
+      name: dsh-rule-context

@@ -1,0 +1,48 @@
+{
+  "name": "dsh-rule-context",
+  "version": "1.0.0",
+  "description": "用户级规则 L0/L1 分级管理：L0 底座自动生成、L1 按任务分类按需加载。",
+  "license": "MIT",
+  "author": "kevin93127",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kevin93127/dsh-rule-context.git"
+  },
+  "homepage": "https://github.com/kevin93127/dsh-rule-context#readme",
+  "bugs": {
+    "url": "https://github.com/kevin93127/dsh-rule-context/issues"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "rule-context"
+  ],
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/init.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
+    }
+  }
+}
