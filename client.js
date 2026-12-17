@@ -35,7 +35,7 @@ window.__ModuleLoader__.load({
 .rcx-num { flex:none; color:var(--dsw-alias-label-tertiary); font-variant-numeric:tabular-nums; }
 .rcx-rule-title { overflow-wrap:anywhere; }
 .rcx-chevron { flex:none; color:var(--dsw-alias-label-tertiary); font-size:12px; }
-.rcx-content { margin:0; padding:10px 12px; border-radius:var(--dsw-radius-sm); background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; max-height:360px; overflow:auto; }
+.rcx-content { margin:0; padding:10px 12px; border-radius:var(--dsw-radius-sm); background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; line-height:1.65; white-space:pre-wrap; overflow-wrap:anywhere; max-height:min(60vh,560px); overflow:auto; }
 .rcx-empty { margin:0; padding:14px; font-size:13px; color:var(--dsw-alias-label-tertiary); }
 .rcx-notice { font-size:12px; color:var(--dsw-alias-label-tertiary); }
 .rcx-error { margin:0; font-size:13px; line-height:20px; color:var(--dsw-alias-state-error-primary); }
@@ -48,8 +48,15 @@ window.__ModuleLoader__.load({
 .rcx-textarea:focus, .rcx-select:focus { outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary)); outline-offset:2px; }
 .rcx-select { box-sizing:border-box; width:100%; height:32px; padding:0 8px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-md); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; }
 .rcx-message { margin:0; font-size:13px; line-height:20px; color:var(--dsw-alias-label-secondary); }
-.rcx-modal { width:min(620px,100%); max-height:calc(100vh - 80px); }
+.rcx-modal.rcx-modal { width:min(620px,100%); max-height:calc(100vh - 80px); }
 .rcx-modal-content { overflow-y:auto; min-height:0; }
+.rcx-modal.rcx-rule-edit-modal { width:min(900px,calc(100vw - 48px)); height:min(86vh,900px); max-height:calc(100vh - 48px); }
+.rcx-rule-edit-content { overflow:hidden; }
+.rcx-rule-edit-content > div:last-child { flex:1 1 auto; min-height:0; overflow-y:auto; }
+.rcx-rule-edit-form { flex:1 1 auto; min-height:0; }
+.rcx-rule-body-field { flex:1 1 auto; min-height:0; }
+.rcx-rule-textarea { flex:1 1 auto; min-height:320px; height:auto; }
+.rcx-modal.rcx-history-modal { width:min(760px,calc(100vw - 48px)); max-height:min(82vh,760px); }
 .rcx-cat-owner { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
 .rcx-search { flex:1; min-width:180px; }
 .rcx-history-list { display:flex; flex-direction:column; gap:8px; }
@@ -63,7 +70,7 @@ window.__ModuleLoader__.load({
 .rcx-actions { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
 @media (max-width: 640px) {
   .rcx-toolbar { align-items:flex-start; }
-  .rcx-modal { width:100%; }
+  .rcx-modal.rcx-modal { width:100%; }
 }
 `
 
@@ -172,11 +179,11 @@ window.__ModuleLoader__.load({
         onClose: () => { if (!busy) onClose() },
         title: (editing ? "编辑规则" : "新增规则") + " · " + levelName,
         closeLabel: "关闭",
-        className: "rcx-modal",
-        contentClassName: "rcx-modal-content",
+        className: "rcx-modal rcx-rule-edit-modal",
+        contentClassName: "rcx-modal-content rcx-rule-edit-content",
         footer,
       },
-        h("div", { className: "rcx-form" },
+        h("div", { className: "rcx-form rcx-rule-edit-form" },
           dialog.level === "L1"
             ? h("p", { className: "rcx-cat-owner" }, "所属任务分类：" + (category ? category.name : "（未找到分类）"))
             : h("p", { className: "rcx-cat-owner" }, "此规则保存后将被写入每次会话自动加载的 L0 规则底座。"),
@@ -189,10 +196,10 @@ window.__ModuleLoader__.load({
               autoFocus: true,
             }),
           ),
-          h("label", { className: "rcx-field" },
+          h("label", { className: "rcx-field rcx-rule-body-field" },
             h("span", { className: "rcx-label" }, "正文（Markdown）"),
             h("textarea", {
-              className: "rcx-textarea",
+              className: "rcx-textarea rcx-rule-textarea",
               value: content,
               onChange: event => { setContent(event.target.value); setLocalError("") },
               placeholder: "规则正文",
@@ -369,7 +376,7 @@ window.__ModuleLoader__.load({
         onClose: () => { if (!busy) onClose() },
         title: "规则历史版本",
         closeLabel: "关闭",
-        className: "rcx-modal",
+        className: "rcx-modal rcx-history-modal",
         contentClassName: "rcx-modal-content",
         footer,
       },
