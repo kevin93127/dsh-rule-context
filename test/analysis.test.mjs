@@ -126,10 +126,29 @@ test('一键解析 HTTP 流程：启动新会话、校验提交、报告展示�
   assert.equal(got.json.analysis.report.summary, '总体结论')
   assert.equal(got.json.quickCheck.stats.rules, 1)
 
-  const draft = await request(ctx, 'POST', { action: 'analysis.draft', expectedRevision: doc.revision })
+  const originalPrompt = ctx.sessionController.prompt
+  let releaseDraft
+  ctx.sessionController.prompt = async (options, signal) => {
+    await originalPrompt(options, signal)
+    if (String(options.content?.[0]?.text).includes('优化稿')) await new Promise(resolve => { releaseDraft = resolve })
+  }
+  const pendingDraft = request(ctx, 'POST', { action: 'analysis.draft', expectedRevision: doc.revision })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const duplicateDraft = await request(ctx, 'POST', { action: 'analysis.draft', expectedRevision: doc.revision })
+  assert.equal(duplicateDraft.statusCode, 409)
+  assert.match(duplicateDraft.json.error, /不要重复点击/)
+  assert.equal(calls.prompts.length, 2)
+  assert.ok(releaseDraft)
+  releaseDraft()
+  const draft = await pendingDraft
   assert.equal(draft.statusCode, 200)
   assert.equal(calls.prompts.length, 2)
   assert.match(calls.prompts[1].content[0].text, /优化稿/)
+  assert.ok(draft.json.analysis.draftAt)
+  const duplicateAfterDone = await request(ctx, 'POST', { action: 'analysis.draft', expectedRevision: doc.revision })
+  assert.equal(duplicateAfterDone.statusCode, 200)
+  assert.equal(calls.prompts.length, 2)
+  assert.equal(duplicateAfterDone.json.analysis.draftAt, draft.json.analysis.draftAt)
 
   const changed = plugin.applyAction(doc, { action: 'rule.update', id: state.snapshot.rules[0].id, title: '改名规则', content: '修改后的正文。' })
   await plugin.saveStore(changed)
@@ -189,4 +208,153 @@ test('一键解析门禁：未结构化范围返回 409，fallback 初始化后�
   assert.equal(fallback.statusCode, 200)
   assert.equal(fallback.json.analysis.status, 'running')
   assert.ok(calls.create)
+}))
+
+test('结构化优化稿：可提交、预览获取、一次应用并记录历史，不能重复应用', () => withHome(async home => {
+  const { ctx, tools, calls } = makeCtx()
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'category.add', name: '测试分类', description: '测试分类说明' })
+  const categoryId = doc.categories.find(cat => cat.name === '测试分类').id
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L1', categoryId, title: '测试规则', content: '这是测试规则正文。' })
+  await plugin.saveStore(doc)
+  plugin.apply(ctx)
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  const started = await request(ctx, 'POST', { action: 'analysis.start', expectedRevision: doc.revision })
+  assert.equal(started.statusCode, 200)
+  const state = await T.readAnalysisState()
+  const ruleId = state.snapshot.rules[0].id
+  await tools.get('rule_context_analysis_submit').execute({
+    analysisId: state.id,
+    summary: '有一个可优化项',
+    findings: [{ kind: 'other', ruleIds: [ruleId], evidence: '这是测试规则正文。', description: '描述', suggestion: '建议' }],
+  }, { agent: { id: 'analysis-session-1' } })
+  const draftPrompt = await request(ctx, 'POST', { action: 'analysis.draft', expectedRevision: doc.revision })
+  assert.equal(draftPrompt.statusCode, 200)
+  assert.match(calls.prompts[1].content[0].text, /rule_context_analysis_draft_submit/)
+
+  const draftTool = tools.get('rule_context_analysis_draft_submit')
+  assert.ok(draftTool)
+  await assert.rejects(() => draftTool.execute({
+    analysisId: state.id,
+    summary: '修改',
+    changes: [{ action: 'rule.update', id: ruleId, title: '新标题', content: '新正文。' }],
+  }, { agent: { id: 'wrong-session' } }), /其他会话/)
+  await assert.rejects(() => draftTool.execute({
+    analysisId: state.id,
+    summary: '非法改动',
+    changes: [{ action: 'rule.update', id: 'no-such-rule', title: '新标题', content: '新正文。' }],
+  }, { agent: { id: 'analysis-session-1' } }), /无法应用/)
+  const draftResult = await draftTool.execute({
+    analysisId: state.id,
+    summary: '修订旧规则并新增一条',
+    changes: [
+      { action: 'rule.update', id: ruleId, title: '新标题', content: '新正文。', reason: '更准确' },
+      { action: 'rule.add', level: 'L1', categoryId, title: '新增规则', content: '新增规则正文。' },
+    ],
+  }, { agent: { id: 'analysis-session-1' } })
+  assert.match(draftResult, /2 项可应用改动/)
+
+  const got = await request(ctx, 'GET')
+  assert.equal(got.json.analysis.draft.changes.length, 2)
+  assert.equal(got.json.analysis.draft.changes[0].reason, '更准确')
+  assert.equal(got.json.analysis.draft.summary, '修订旧规则并新增一条')
+
+  const applied = await request(ctx, 'POST', { action: 'analysis.apply', expectedRevision: doc.revision })
+  assert.equal(applied.statusCode, 200)
+  assert.equal(applied.json.document.revision, doc.revision + 1)
+  assert.equal(applied.json.document.rules.length, 2)
+  assert.equal(applied.json.document.rules.find(rule => rule.id === ruleId).title, '新标题')
+  assert.equal(applied.json.analysis.appliedRevision, doc.revision + 1)
+  assert.ok(applied.json.analysis.appliedAt)
+  assert.equal(applied.json.history[0].action, 'analysis.apply')
+
+  const again = await request(ctx, 'POST', { action: 'analysis.apply', expectedRevision: applied.json.document.revision })
+  assert.equal(again.statusCode, 409)
+  assert.match(again.json.error, /已经应用/)
+}))
+
+test('applyAnalysisDraft 拒绝过期 revision、被外部改动的快照和已应用的报告', () => withHome(async () => {
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '规则', content: '正文' })
+  await plugin.saveStore(doc)
+  const ruleId = doc.rules[0].id
+  const state = {
+    id: 'analysis-x',
+    status: 'done',
+    revision: doc.revision,
+    snapshot: structuredClone(doc),
+    draft: { changes: [{ action: 'rule.update', id: ruleId, title: '新标题', content: '新正文' }] },
+  }
+  const next = plugin.applyAnalysisDraft(doc, state)
+  assert.equal(next.revision, doc.revision + 1)
+  assert.equal(next.rules[0].title, '新标题')
+  assert.throws(() => plugin.applyAnalysisDraft({ ...doc, revision: doc.revision + 1 }, state), /已过期/)
+  const modified = structuredClone(doc)
+  modified.rules[0].content = '被直接改过的正文'
+  assert.throws(() => plugin.applyAnalysisDraft(modified, state), /快照不一致/)
+  assert.throws(() => plugin.applyAnalysisDraft(doc, { ...state, appliedAt: '2026-01-01T00:00:00.000Z' }), /已经应用/)
+}))
+
+test('项目级解析报告提交按会话 cwd 找到项目状态（不误读全局）', () => withHome(async home => {
+  const workspace = join(home, 'project-submit')
+  await mkdir(workspace, { recursive: true })
+  const { ctx, tools } = makeCtx()
+  ctx.workspaceRegistry.list = async () => [{ id: 'w1', path: workspace, title: '项目提交测试' }]
+  await plugin.readStore()
+  const scope = { kind: 'project', workspacePath: workspace, workspaceTitle: '项目提交测试' }
+  await T.withScope(scope, async () => {
+    let doc = await plugin.readStore()
+    doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '项目规则', content: '项目必须遵守。' })
+    await plugin.saveStore(doc)
+  })
+  plugin.apply(ctx)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const url = '/api/rule-context?scope=project&workspace=' + encodeURIComponent(workspace) + '&title=' + encodeURIComponent('项目提交测试')
+  const started = await request(ctx, 'POST', { action: 'analysis.start', expectedRevision: 1 }, url)
+  assert.equal(started.statusCode, 200)
+  const state = await T.withScope(scope, () => T.readAnalysisState())
+  assert.equal(state.sessionId, 'analysis-session-1')
+  const lines = await tools.get('rule_context_analysis_submit').execute({
+    analysisId: state.id,
+    summary: '项目级结论',
+    findings: [{ kind: 'other', ruleIds: [state.snapshot.rules[0].id], evidence: '项目必须遵守。', description: '描述', suggestion: '建议' }],
+  }, { agent: { id: 'analysis-session-1', session: { header: { cwd: workspace } } } })
+  assert.match(lines, /已保存/)
+  const globalState = await T.readAnalysisState()
+  assert.equal(globalState, null)
+  const got = await request(ctx, 'GET', undefined, url)
+  assert.equal(got.json.analysis.status, 'done')
+}))
+
+test('rule_context_edit 受控写工具：expectedRevision 门禁、一次原子提交并记历史', () => withHome(async () => {
+  const { ctx, tools } = makeCtx()
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '原规则', content: '原正文' })
+  await plugin.saveStore(doc)
+  plugin.apply(ctx)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const tool = tools.get('rule_context_edit')
+  assert.ok(tool)
+  await assert.rejects(() => tool.execute({
+    expectedRevision: doc.revision - 1,
+    changes: [{ action: 'rule.add', level: 'L0', title: '新规则', content: '新正文' }],
+  }, { agent: { id: 'session-a' } }), /其他窗口/)
+  const result = await tool.execute({
+    expectedRevision: doc.revision,
+    summary: '会话内批量改规则',
+    changes: [
+      { action: 'rule.update', id: doc.rules[0].id, title: '改名', content: '改后正文' },
+      { action: 'rule.add', level: 'L0', title: '新规则', content: '新正文' },
+    ],
+  }, { agent: { id: 'session-a' } })
+  assert.match(result, /2 项改动/)
+  assert.match(result, new RegExp('revision ' + (doc.revision + 1)))
+  const after = await plugin.readStore()
+  assert.equal(after.revision, doc.revision + 1)
+  assert.equal(after.rules.length, 2)
+  assert.equal(after.rules.find(rule => rule.id === doc.rules[0].id).title, '改名')
+  const history = await T.readHistory()
+  assert.equal(history[history.length - 1].summary, '会话内批量改规则')
+  assert.equal(history[history.length - 1].revision, doc.revision)
 }))

@@ -25,6 +25,7 @@ let hostContext = null
 let initializing = null
 const loadedBySession = new Map()
 const projectInjected = new WeakMap()
+const draftRequestsInFlight = new Set()
 let loadLogWrite = Promise.resolve()
 const scopeStorage = new AsyncLocalStorage()
 const GLOBAL_SCOPE = Object.freeze({ kind: 'global' })
@@ -309,6 +310,23 @@ function assertExpectedRevision(doc, expected) {
 export function applyGuardedAction(doc, action) {
   assertExpectedRevision(doc, action?.expectedRevision)
   return applyAction(doc, action)
+}
+
+/** 纯函数：把同一组改动作为一个 revision 原子应用。 */
+function applyActionBatch(doc, changes) {
+  if (!Array.isArray(changes) || changes.length === 0) fail('changes 必须是非空数组')
+  if (changes.length > 50) fail('changes 最多 50 条')
+  let next = doc
+  for (const [index, change] of changes.entries()) {
+    try {
+      next = applyAction(next, change)
+    } catch (error) {
+      fail(`changes[${index}] 无法应用：${error?.message ?? error}`, Number.isInteger(error?.status) ? error.status : 400)
+    }
+  }
+  next.revision = (Number.isFinite(doc.revision) ? doc.revision : 0) + 1
+  next.updatedAt = new Date().toISOString()
+  return next
 }
 
 async function readHistoryFile() {
@@ -1006,6 +1024,71 @@ export function normalizeAnalysisReport(state, payload) {
   return { summary, findings, uncertainties, submittedAt: new Date().toISOString() }
 }
 
+/** 纯函数：校验解析会话提交的结构化优化稿；改动先在快照副本上完整试跑。 */
+export function normalizeAnalysisDraft(state, payload) {
+  if (!isRecord(payload)) fail('提交必须是一个对象')
+  if (payload.analysisId !== state.id) fail('analysisId 与当前规则解析任务不匹配', 409)
+  if (state.appliedAt) fail('这份规则解析的优化稿已应用，请重新解析', 409)
+  if (!Array.isArray(payload.changes) || payload.changes.length === 0) fail('changes 必须是非空数组')
+  if (payload.changes.length > 50) fail('changes 最多 50 条')
+  const summary = cleanOptional(payload.summary, 'summary')
+  if (summary.length > 2000) fail('summary 过长（最多 2000 字）')
+  let scratch = structuredClone(state.snapshot)
+  const changes = []
+  for (const [index, item] of payload.changes.entries()) {
+    if (!isRecord(item)) fail(`changes[${index}] 必须是对象`)
+    const { reason: rawReason, ...action } = item
+    const reason = cleanOptional(rawReason, `changes[${index}].reason`)
+    if (reason.length > 1000) fail(`changes[${index}].reason 过长（最多 1000 字）`)
+    try {
+      scratch = applyAction(scratch, action)
+    } catch (error) {
+      fail(`changes[${index}] 无法应用：${error?.message ?? error}`, Number.isInteger(error?.status) ? error.status : 400)
+    }
+    changes.push(reason ? { ...structuredClone(action), reason } : structuredClone(action))
+  }
+  return { summary, changes, submittedAt: new Date().toISOString() }
+}
+
+/** 纯函数：把已提交的结构化优化稿一次性应用到当前规则。 */
+export function applyAnalysisDraft(doc, state) {
+  if (!state || state.status !== 'done') fail('当前没有已完成的规则解析报告，请先运行一键解析', 409)
+  if (!state.draft || !Array.isArray(state.draft.changes) || state.draft.changes.length === 0) {
+    fail('当前解析报告还没有可应用的优化稿，请先在解析会话中生成优化稿', 409)
+  }
+  if (state.appliedAt) fail('这份规则解析的优化稿已经应用，如需再次调整请重新解析', 409)
+  const revision = Number.isFinite(doc.revision) ? doc.revision : 0
+  if (state.revision !== revision) fail('规则已变化，解析报告已过期，请重新解析', 409)
+  if (JSON.stringify(doc) !== JSON.stringify(state.snapshot)) {
+    fail('当前规则与解析时的快照不一致，请重新解析后再应用优化稿', 409)
+  }
+  let next = structuredClone(doc)
+  for (const change of state.draft.changes) next = applyAction(next, change)
+  next.revision = revision + 1
+  next.updatedAt = new Date().toISOString()
+  return next
+}
+
+/** 找到当前工具调用会话对应的解析状态（全局或项目级），避免误读全局状态。 */
+async function findAnalysisForExec(exec) {
+  const sessionId = exec?.agent?.id
+  const globalState = await readAnalysisState()
+  if (globalState && (!sessionId || !globalState.sessionId || globalState.sessionId === sessionId)) {
+    return { state: globalState, scope: GLOBAL_SCOPE }
+  }
+  const cwd = exec?.agent?.session?.header?.cwd
+  if (cwd) {
+    const workspace = workspaceForCwd(cwd, await listWorkspaces(hostContext))
+    if (workspace) {
+      const scope = { kind: 'project', workspacePath: workspace.path, workspaceTitle: workspace.title }
+      const state = await scopeStorage.run(scope, readAnalysisState)
+      if (state && (!sessionId || !state.sessionId || state.sessionId === sessionId)) return { state, scope }
+    }
+  }
+  if (globalState) return { state: globalState, scope: GLOBAL_SCOPE }
+  return null
+}
+
 export function createAnalysisSubmitTool() {
   return {
     name: 'rule_context_analysis_submit',
@@ -1042,8 +1125,9 @@ export function createAnalysisSubmitTool() {
       },
     },
     async execute(args, exec) {
-      const state = await readAnalysisState()
-      if (!state) fail('当前没有规则解析任务', 404)
+      const found = await findAnalysisForExec(exec)
+      if (!found) fail('当前没有规则解析任务', 404)
+      const { state, scope } = found
       if (state.status !== 'running') fail('当前没有进行中的规则解析任务', 409)
       const sessionId = exec?.agent?.id
       if (state.sessionId && sessionId && state.sessionId !== sessionId) fail('不能由其他会话提交此规则解析报告', 403)
@@ -1051,8 +1135,64 @@ export function createAnalysisSubmitTool() {
       state.status = 'done'
       state.report = report
       state.finishedAt = new Date().toISOString()
-      await writeAnalysisState(state)
+      await scopeStorage.run(scope, () => writeAnalysisState(state))
       return `规则解析报告已保存：共 ${report.findings.length} 条发现。规则管理页可查看详情。`
+    },
+  }
+}
+
+export function createAnalysisDraftSubmitTool() {
+  return {
+    name: 'rule_context_analysis_draft_submit',
+    description: '提交 rule-context 一键解析的结构化优化稿（可应用的改动清单）。只能在解析报告完成后由原解析会话调用；只保存草稿，不直接修改规则，用户可在规则管理页预览并确认应用。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        analysisId: { type: 'string' },
+        summary: { type: 'string' },
+        changes: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          items: {
+            type: 'object',
+            additionalProperties: true,
+            properties: {
+              action: { type: 'string', enum: ['category.add', 'category.update', 'category.delete', 'rule.add', 'rule.update', 'rule.delete', 'rule.move'] },
+              id: { type: 'string' },
+              name: { type: 'string' },
+              description: { type: 'string' },
+              examples: { type: 'string' },
+              title: { type: 'string' },
+              content: { type: 'string' },
+              level: { type: 'string', enum: ['L0', 'L1'] },
+              categoryId: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['action'],
+          },
+        },
+      },
+      required: ['analysisId', 'summary', 'changes'],
+    },
+    output: {
+      schema: { type: 'string' },
+      render(_args, value) {
+        return [{ type: 'text', text: String(value ?? '') }]
+      },
+    },
+    async execute(args, exec) {
+      const found = await findAnalysisForExec(exec)
+      if (!found) fail('当前没有规则解析任务', 404)
+      const { state, scope } = found
+      const sessionId = exec?.agent?.id
+      if (state.sessionId && sessionId && state.sessionId !== sessionId) fail('不能由其他会话提交此规则解析优化稿', 403)
+      if (state.status !== 'done') fail('规则解析报告尚未提交，不能提交优化稿', 409)
+      state.draft = normalizeAnalysisDraft(state, args)
+      state.draftSubmittedAt = state.draft.submittedAt
+      await scopeStorage.run(scope, () => writeAnalysisState(state))
+      return `规则优化稿已保存：共 ${state.draft.changes.length} 项可应用改动。请在规则管理页预览后确认应用。`
     },
   }
 }
@@ -1061,20 +1201,30 @@ async function requestAnalysisDraft(ctx, doc) {
   const state = await readAnalysisState()
   if (!state || state.status !== 'done' || !state.report) fail('当前没有已完成的规则解析报告，请先运行一键解析', 409)
   if (state.revision !== (Number.isFinite(doc.revision) ? doc.revision : 0)) fail('规则已变化，解析报告已过期，请重新解析', 409)
+  if (state.draftAt) return state
+  if (draftRequestsInFlight.has(state.id)) fail('优化稿请求已发出，请等待原解析会话生成，不要重复点击', 409)
   if (typeof state.sessionId !== 'string' || state.sessionId === '') fail('原规则解析会话不存在，无法生成优化稿，请重新解析', 409)
   if (typeof ctx?.sessionController?.prompt !== 'function') fail('sessionController 服务不可用', 503)
   const promptText = [
-    '请基于你刚才的规则解析报告，在对话中给出一份可直接替换的规则优化稿。',
+    '请基于你刚才的规则解析报告，给出一份可直接应用的规则优化稿，并调用工具 rule_context_analysis_draft_submit 提交结构化改动。',
     `分析状态文件：${rulePaths().analysis}（里面包含 snapshot 与 report）。`,
-    '只展示建议，不要写文件，也不要修改任何规则。',
-    '请包括：按 finding 逐条说明的修改理由、需要修改的规则（用规则编号和标题标识）、以及完整的优化后规则正文。',
+    '只展示建议并提交草稿，不要写文件，也不要修改任何规则；用户在规则管理页预览并确认后才会应用。',
+    '请在对话中给出：按 finding 逐条说明的修改理由、需要修改的规则（用规则编号和标题标识）、以及完整的优化后规则正文。',
+    '同时调用 rule_context_analysis_draft_submit：{"analysisId":"' + state.id + '","summary":"优化稿的简短说明","changes":[{"action":"rule.update","id":"rule-...","title":"...","content":"...","reason":"..."}]}。',
+    'changes 支持与设置页相同的 action：rule.update / rule.move / rule.delete / rule.add / category.add / category.update / category.delete；每条可带 reason。只能引用快照中真实存在的 id，不得编造 id。',
+    '没有可安全应用的改动时请不要调用该工具，只用文字说明。',
   ].join('\n')
-  await ctx.sessionController.prompt({
-    sessionId: state.sessionId,
-    requestId: `rule-context-analysis-draft-${randomUUID()}`,
-    mode: 'queue',
-    content: [{ type: 'text', text: promptText }],
-  }, new AbortController().signal)
+  draftRequestsInFlight.add(state.id)
+  try {
+    await ctx.sessionController.prompt({
+      sessionId: state.sessionId,
+      requestId: `rule-context-analysis-draft-${randomUUID()}`,
+      mode: 'queue',
+      content: [{ type: 'text', text: promptText }],
+    }, new AbortController().signal)
+  } finally {
+    draftRequestsInFlight.delete(state.id)
+  }
   state.draftAt = new Date().toISOString()
   await writeAnalysisState(state)
   return state
@@ -1345,6 +1495,16 @@ async function handleRequestScoped(ctx, req, res) {
         assertExpectedRevision(current, action.expectedRevision)
         await requestAnalysisDraft(ctx, current)
         next = current
+      } else if (action?.action === 'analysis.apply') {
+        assertExpectedRevision(current, action.expectedRevision)
+        const analysisState = await readAnalysisState()
+        if (!analysisState) fail('当前没有规则解析任务', 404)
+        next = applyAnalysisDraft(current, analysisState)
+        await recordHistory(current, action, `应用规则解析优化稿（${analysisState.draft.changes.length} 项改动）`)
+        await saveStore(next)
+        analysisState.appliedAt = new Date().toISOString()
+        analysisState.appliedRevision = next.revision
+        await writeAnalysisState(analysisState)
       } else if (action?.action === 'history.restore') {
         assertExpectedRevision(current, action.expectedRevision)
         if (typeof action.id !== 'string' || action.id.trim() === '') fail('缺少历史记录 id')
@@ -1514,6 +1674,55 @@ export function createLoadTool() {
   }
 }
 
+export function createRuleEditTool() {
+  return {
+    name: 'rule_context_edit',
+    description: '受控修改 rule-context 规则库（默认用户全局级；scope: "project" 按当前会话工作目录修改所属工作区的项目级规则）。只在用户明确确认要修改规则后调用。必须先带 expectedRevision；多项改动作为一次原子提交并写入历史快照。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        expectedRevision: { type: 'integer' },
+        summary: { type: 'string', description: '本次改动的一句话摘要，会写入历史版本。' },
+        scope: { type: 'string', enum: ['project'], description: '省略时修改用户全局规则；设为 "project" 时修改当前会话所属工作区的项目级规则。' },
+        changes: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 50,
+          description: '与设置页一致的写操作列表：category.add / category.update / category.delete / rule.add / rule.update / rule.delete / rule.move。',
+          items: { type: 'object', additionalProperties: true },
+        },
+      },
+      required: ['expectedRevision', 'changes'],
+    },
+    output: {
+      schema: { type: 'string' },
+      render(_args, value) {
+        return [{ type: 'text', text: String(value ?? '') }]
+      },
+    },
+    async execute(args, exec) {
+      let scope = GLOBAL_SCOPE
+      if (args?.scope === 'project') {
+        const cwd = exec?.agent?.session?.header?.cwd
+        if (!cwd) return '无法确定当前会话的工作目录（exec.agent.session.header.cwd 缺失），因此未修改项目级规则。'
+        const workspace = workspaceForCwd(cwd, await listWorkspaces(hostContext))
+        if (!workspace) return `当前会话工作目录 ${cwd} 不属于任何已登记的工作区，因此未修改项目级规则。`
+        scope = { kind: 'project', workspacePath: workspace.path, workspaceTitle: workspace.title }
+      }
+      return await scopeStorage.run(scope, async () => {
+        const current = await readStore()
+        assertExpectedRevision(current, args?.expectedRevision)
+        if (!Array.isArray(args?.changes) || args.changes.length === 0) fail('changes 必须是非空数组')
+        const next = applyActionBatch(current, args.changes)
+        await recordHistory(current, { action: 'rule_context_edit' }, cleanOptional(args?.summary, 'summary') || `会话内修改规则（${args.changes.length} 项）`)
+        await saveStore(next)
+        return `规则修改已保存：${args.changes.length} 项改动，revision ${next.revision}。可用设置页「历史版本」恢复本次修改前的状态。`
+      })
+    },
+  }
+}
+
 export function apply(ctx) {
   hostContext = ctx
   ctx.logger?.info?.('rule-context: L0 底座 + L1 按需规则加载')
@@ -1525,6 +1734,8 @@ export function apply(ctx) {
   ctx.tools.register(createLoadTool())
   ctx.tools.register(createInitSubmitTool())
   ctx.tools.register(createAnalysisSubmitTool())
+  ctx.tools.register(createAnalysisDraftSubmitTool())
+  ctx.tools.register(createRuleEditTool())
   ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
     const decision = await next()
     if (decision.kind === 'reject' || signal?.aborted) return decision
@@ -1593,7 +1804,12 @@ export const __testing = {
   initializeProjectStore,
   quickCheck,
   normalizeAnalysisReport,
+  normalizeAnalysisDraft,
+  applyAnalysisDraft,
   createAnalysisSubmitTool,
+  createAnalysisDraftSubmitTool,
+  createRuleEditTool,
+  applyActionBatch,
   startAnalysis,
   requestAnalysisDraft,
   readAnalysisState,

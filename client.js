@@ -8,6 +8,8 @@ window.__ModuleLoader__.load({
     const { useCallback, useEffect, useState } = React
     const { Button, Input, Modal } = require("@deepseek-ai/dsh-client-ui-primitives")
 
+    let clientContext = null
+
     const CSS = `
 .rcx-section { display:flex; flex-direction:column; gap:12px; max-width:760px; color:var(--dsw-alias-label-primary); }
 .rcx-heading { margin:0; font-size:18px; font-weight:600; }
@@ -80,9 +82,13 @@ window.__ModuleLoader__.load({
 .rcx-candidate-size { color:var(--dsw-alias-label-tertiary); }
 .rcx-analysis { display:flex; flex-direction:column; gap:8px; padding:12px 14px; }
 .rcx-analysis-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.rcx-analysis-head-actions { margin-left:auto; display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
 .rcx-analysis-title { margin:0; font-size:14px; font-weight:600; }
 .rcx-analysis-body { display:flex; flex-direction:column; gap:8px; }
 .rcx-analysis-summary { margin:0; font-size:13px; line-height:20px; }
+.rcx-analysis-draft { display:flex; flex-direction:column; gap:6px; padding:10px 12px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm); background:var(--dsw-alias-bg-layer-1); }
+.rcx-apply-list { display:flex; flex-direction:column; gap:8px; max-height:50vh; overflow-y:auto; }
+.rcx-apply-change { display:flex; flex-direction:column; gap:4px; padding:8px 10px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm); }
 .rcx-finding { display:flex; flex-direction:column; gap:4px; padding:10px 12px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm); }
 .rcx-finding-head { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
 .rcx-tag { font-size:12px; line-height:18px; padding:0 6px; border-radius:999px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); }
@@ -171,6 +177,28 @@ window.__ModuleLoader__.load({
       redundant: "冗余 / 非必要细节",
       routing: "分类与路由",
       other: "其他",
+    }
+
+    function describeAnalysisChange(change, doc) {
+      const rules = Array.isArray(doc?.rules) ? doc.rules : []
+      const categories = Array.isArray(doc?.categories) ? doc.categories : []
+      const rule = rules.find(item => item.id === change?.id)
+      const category = categories.find(item => item.id === change?.id)
+      const ruleName = rule
+        ? (rule.number != null ? rule.number + ". " + rule.title : String(rule.title || rule.id))
+        : (change?.title || change?.id || "未知规则")
+      const categoryName = category ? category.name : (change?.name || change?.id || "未知分类")
+      switch (change?.action) {
+        case "category.add": return "新增任务分类「" + (change.name || "") + "」"
+        case "category.update": return "编辑任务分类「" + categoryName + "」"
+        case "category.delete": return "删除任务分类「" + categoryName + "」及其 L1 规则"
+        case "rule.add": return "新增 " + (change.level || "L0") + " 规则「" + (change.title || "") + "」"
+        case "rule.update": return "编辑规则「" + ruleName + "」"
+        case "rule.delete": return "删除规则「" + ruleName + "」"
+        case "rule.move": return "移动规则「" + ruleName + "」到 " + (change.level || "?")
+          + (change.level === "L1" && change.categoryId ? "（" + (categories.find(item => item.id === change.categoryId)?.name || change.categoryId) + "）" : "")
+        default: return String(change?.action || "未知改动")
+      }
     }
 
     function RuleEditorDialog({ dialog, categories, l0Chars, busy, error, onClose, onSubmit }) {
@@ -391,6 +419,48 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function AnalysisApplyDialog({ analysis, doc, busy, error, onClose, onSubmit }) {
+      const draft = analysis?.draft
+      const changes = draft && Array.isArray(draft.changes) ? draft.changes : []
+      const currentRevision = Number.isFinite(doc?.revision) ? doc.revision : 0
+      const footer = [
+        h(Button, { key: "cancel", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "取消"),
+        h(Button, {
+          key: "apply",
+          variant: "primary",
+          onClick: () => onSubmit({ action: "analysis.apply" }),
+          disabled: busy,
+        }, busy ? "应用中…" : "确认应用"),
+      ]
+      return h(Modal, {
+        open: true,
+        onClose: () => { if (!busy) onClose() },
+        title: "预览并应用规则优化稿",
+        closeLabel: "关闭",
+        className: "rcx-modal",
+        contentClassName: "rcx-modal-content",
+        footer,
+      },
+        h("div", { className: "rcx-form" },
+          h("p", { className: "rcx-message" }, "将把解析会话提交的 " + changes.length + " 项改动一次性应用到当前规则。确认后 revision 从 " + currentRevision + " 变为 " + (currentRevision + 1) + "，应用前的状态会记入「历史版本」，可以恢复。"),
+          draft?.summary ? h("p", { className: "rcx-analysis-summary" }, "优化稿结论：" + draft.summary) : null,
+          h("div", { className: "rcx-apply-list" },
+            changes.map((change, index) => {
+              const beforeRule = Array.isArray(doc?.rules) ? doc.rules.find(item => item.id === change?.id) : null
+              return h("div", { className: "rcx-apply-change", key: "apply-change-" + index },
+                h("p", { className: "rcx-analysis-summary" }, (index + 1) + ". " + describeAnalysisChange(change, doc)),
+                change.reason ? h("p", { className: "rcx-help" }, "理由：" + change.reason) : null,
+                change.action === "rule.update" && beforeRule
+                  ? renderPreview(beforeRule.content ?? "", change.content ?? "")
+                  : (change.action === "rule.add" ? renderPreview("", change.content ?? "") : null),
+              )
+            }),
+          ),
+          error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
+        ),
+      )
+    }
+
     function HistoryDialog({ history, currentRevision, busy, error, onClose, onSubmit }) {
       const [pendingId, setPendingId] = useState("")
       const entries = Array.isArray(history) ? history.slice().reverse() : []
@@ -465,6 +535,7 @@ window.__ModuleLoader__.load({
       const [pickedCandidates, setPickedCandidates] = useState(() => new Set())
       const [analysis, setAnalysis] = useState(null)
       const [quickCheck, setQuickCheck] = useState(null)
+      const [analysisExpanded, setAnalysisExpanded] = useState(false)
 
       const reload = useCallback(async () => {
         setLoading(true)
@@ -489,11 +560,12 @@ window.__ModuleLoader__.load({
 
       const initializationPending = doc?.initialization?.status === "pending"
       const analysisRunning = analysis?.status === "running"
+      const analysisDraftPending = analysis?.status === "done" && Boolean(analysis.draftAt) && !analysis.draft
       useEffect(() => {
-        if (!initializationPending && !analysisRunning) return undefined
+        if (!initializationPending && !analysisRunning && !analysisDraftPending) return undefined
         const timer = setInterval(() => { void reload() }, 3000)
         return () => clearInterval(timer)
-      }, [initializationPending, analysisRunning, reload])
+      }, [initializationPending, analysisRunning, analysisDraftPending, reload])
 
       useEffect(() => {
         if (!notice) return undefined
@@ -513,6 +585,7 @@ window.__ModuleLoader__.load({
           setAnalysis(payload.analysis ?? null)
           setQuickCheck(payload.quickCheck ?? null)
           setDialog(null)
+          if (action?.action === "analysis.start" || action?.action === "analysis.apply") setAnalysisExpanded(false)
           setNotice(successText)
         } catch (err) {
           setError(err.message || String(err))
@@ -560,6 +633,7 @@ window.__ModuleLoader__.load({
         setHistory([])
         setAnalysis(null)
         setQuickCheck(null)
+        setAnalysisExpanded(false)
         setDialog(null)
         setQuery("")
         setError("")
@@ -747,45 +821,91 @@ window.__ModuleLoader__.load({
             analysisGate ? h("p", { className: "rcx-hint", id: "rcx-analysis-gate", role: "status" }, analysisGate) : null,
           )
         }
-        const stale = Number.isFinite(analysis.revision) && analysis.revision !== (Number.isFinite(doc.revision) ? doc.revision : 0)
+        const applied = Boolean(analysis.appliedAt)
+        const stale = !applied && Number.isFinite(analysis.revision) && analysis.revision !== (Number.isFinite(doc.revision) ? doc.revision : 0)
         const report = analysis.report
-        const statusName = analysis.status === "running" ? "进行中" : analysis.status === "done" ? "已完成" : analysis.status === "failed" ? "失败" : String(analysis.status || "未知")
+        const statusName = applied ? "已应用" : analysis.status === "running" ? "进行中" : analysis.status === "done" ? "已完成" : analysis.status === "failed" ? "失败" : String(analysis.status || "未知")
+        const canOpenSession = typeof analysis.sessionId === "string" && analysis.sessionId.length > 0
+        const draftRequested = Boolean(analysis.draftAt)
+        const draft = analysis.draft
+        const hasDraft = Boolean(draft && Array.isArray(draft.changes) && draft.changes.length > 0)
+        const canExpand = analysis.status === "done" && Boolean(report)
+        const openSession = () => {
+          if (clientContext?.uiWorkspace?.openSession && canOpenSession) clientContext.uiWorkspace.openSession(analysis.sessionId)
+        }
         return h("div", { className: "rcx-card rcx-analysis", role: "region", "aria-label": "规则解析" },
           h("div", { className: "rcx-analysis-head" },
             h("h3", { className: "rcx-analysis-title" }, "规则解析 · " + statusName),
             h("span", { className: "rcx-count" }, "revision " + analysis.revision),
             stale ? h("span", { className: "rcx-tag rcx-budget-over" }, "已过期") : null,
+            h("div", { className: "rcx-analysis-head-actions" },
+              canExpand ? h(Button, {
+                size: "sm",
+                variant: "ghost",
+                "aria-expanded": analysisExpanded,
+                onClick: () => setAnalysisExpanded(value => !value),
+              }, analysisExpanded ? "收起解析结果" : "展开解析结果") : null,
+              canOpenSession ? h(Button, { size: "sm", variant: "outline", onClick: openSession }, "查看解析会话") : null,
+            ),
           ),
           analysisGate ? h("p", { className: "rcx-hint", id: "rcx-analysis-gate", role: "status" }, analysisGate) : null,
-          analysis.status === "running" ? h("p", { className: "rcx-desc" }, "已创建一个新的本地解析会话，正在分析规则。完成后本卡片会自动刷新；也可以稍后回来查看。") : null,
+          analysis.status === "running" ? h(React.Fragment, null,
+            h("p", { className: "rcx-desc" }, "已创建一个新的本地解析会话，正在分析规则。完成后本卡片会自动刷新；也可以稍后回来查看。"),
+          ) : null,
           analysis.status === "failed" ? h("p", { className: "rcx-error", role: "alert" }, analysis.error || "规则解析失败，请重新点击「一键解析」。") : null,
+          applied ? h("p", { className: "rcx-hint" }, "已应用优化稿，revision " + (analysis.appliedRevision ?? "?") + "。如需继续调整，请重新点击「一键解析」。") : null,
           analysis.status === "done" && report
-            ? h("div", { className: "rcx-analysis-body" },
-              h("p", { className: "rcx-analysis-summary" }, "结论：" + (report.summary || "")),
-              Array.isArray(report.findings) && report.findings.length > 0
-                ? report.findings.map((finding, index) => h("div", { className: "rcx-finding", key: "finding-" + index },
-                  h("div", { className: "rcx-finding-head" },
-                    h("span", { className: "rcx-tag" }, ANALYSIS_KIND_LABELS[finding.kind] || finding.kind),
-                    h("span", { className: "rcx-finding-meta" }, "涉及规则：" + (finding.ruleIds || []).join("、")),
+            ? (analysisExpanded
+              ? h("div", { className: "rcx-analysis-body" },
+                h("p", { className: "rcx-analysis-summary" }, "结论：" + (report.summary || "")),
+                Array.isArray(report.findings) && report.findings.length > 0
+                  ? report.findings.map((finding, index) => h("div", { className: "rcx-finding", key: "finding-" + index },
+                    h("div", { className: "rcx-finding-head" },
+                      h("span", { className: "rcx-tag" }, ANALYSIS_KIND_LABELS[finding.kind] || finding.kind),
+                      h("span", { className: "rcx-finding-meta" }, "涉及规则：" + (finding.ruleIds || []).join("、")),
+                    ),
+                    h("p", { className: "rcx-desc" }, "问题：" + (finding.description || "")),
+                    h("p", { className: "rcx-desc" }, "证据：" + (finding.evidence || "")),
+                    h("p", { className: "rcx-desc" }, "建议：" + (finding.suggestion || "")),
+                  ))
+                  : h("p", { className: "rcx-desc" }, "未发现需要处理的问题。"),
+                Array.isArray(report.uncertainties) && report.uncertainties.length > 0
+                  ? h("div", null,
+                    h("p", { className: "rcx-label" }, "未确认"),
+                    h("ul", { className: "rcx-issue-list" }, report.uncertainties.map((item, index) => h("li", { className: "rcx-issue", key: "uncertainty-" + index }, item))),
+                  )
+                  : null,
+                stale
+                  ? h("p", { className: "rcx-hint" }, "规则已变更，此报告对应旧 revision，请重新点击「一键解析」。")
+                  : h(React.Fragment, null,
+                    hasDraft
+                      ? h("div", { className: "rcx-analysis-draft" },
+                        h("p", { className: "rcx-label" }, "结构化优化稿 · " + draft.changes.length + " 项可应用改动"),
+                        draft.summary ? h("p", { className: "rcx-analysis-summary" }, "优化稿结论：" + draft.summary) : null,
+                        applied
+                          ? h("p", { className: "rcx-hint" }, "已于 " + formatTime(analysis.appliedAt) + " 应用，revision " + (analysis.appliedRevision ?? "?"))
+                          : h("div", { className: "rcx-actions" },
+                            h(Button, { size: "sm", variant: "primary", disabled: busy, onClick: () => openDialog({ kind: "analysis-apply" }) }, "一键应用"),
+                            h("span", { className: "rcx-hint" }, "点击后先预览改动，确认后才会写入规则。"),
+                          ),
+                      )
+                      : h(React.Fragment, null,
+                        h("div", { className: "rcx-actions" },
+                          h(Button, {
+                            size: "sm",
+                            variant: "primary",
+                            disabled: busy || draftRequested,
+                            title: draftRequested ? "同一份解析报告只会请求一次；重新解析后可再次生成" : undefined,
+                            onClick: () => { void submitAction({ action: "analysis.draft" }, "已请求生成优化稿，可点击「查看解析会话」") },
+                          }, draftRequested ? "已请求生成优化稿" : "按解析结果生成优化稿"),
+                        ),
+                        draftRequested
+                          ? h("p", { className: "rcx-desc", role: "status" }, "已于 " + formatTime(analysis.draftAt) + " 请求生成优化稿，等待原解析会话提交结构化优化稿…")
+                          : h("p", { className: "rcx-hint" }, "只读：让解析会话在对话中展示优化稿，不会自动修改规则。"),
+                      ),
                   ),
-                  h("p", { className: "rcx-desc" }, "问题：" + (finding.description || "")),
-                  h("p", { className: "rcx-desc" }, "证据：" + (finding.evidence || "")),
-                  h("p", { className: "rcx-desc" }, "建议：" + (finding.suggestion || "")),
-                ))
-                : h("p", { className: "rcx-desc" }, "未发现需要处理的问题。"),
-              Array.isArray(report.uncertainties) && report.uncertainties.length > 0
-                ? h("div", null,
-                  h("p", { className: "rcx-label" }, "未确认"),
-                  h("ul", { className: "rcx-issue-list" }, report.uncertainties.map((item, index) => h("li", { className: "rcx-issue", key: "uncertainty-" + index }, item))),
-                )
-                : null,
-              stale
-                ? h("p", { className: "rcx-hint" }, "规则已变更，此报告对应旧 revision，请重新点击「一键解析」。")
-                : h("div", { className: "rcx-actions" },
-                  h(Button, { size: "sm", variant: "primary", disabled: busy, onClick: () => { void submitAction({ action: "analysis.draft" }, "已请求生成优化稿") } }, "按解析结果生成优化稿"),
-                  h("span", { className: "rcx-hint" }, "只读：让解析会话在对话中展示优化稿，不会自动修改规则。"),
-                ),
-            )
+              )
+              : h("p", { className: "rcx-hint" }, "解析结果已折叠；点击「展开解析结果」查看结论与优化建议。"))
             : null,
         )
       }
@@ -808,6 +928,7 @@ window.__ModuleLoader__.load({
         else if (dialog.kind === "move-to-l1") activeDialog = h(MoveToL1Dialog, { ...common, dialog, categories, key: "move-" + dialog.rule.id })
         else if (dialog.kind === "confirm") activeDialog = h(ConfirmDialog, { ...common, dialog, key: "confirm-" + (dialog.action && dialog.action.action) + "-" + (dialog.action && dialog.action.id) })
         else if (dialog.kind === "history") activeDialog = h(HistoryDialog, { ...common, history, currentRevision: Number.isFinite(doc.revision) ? doc.revision : 0, key: "history" })
+        else if (dialog.kind === "analysis-apply") activeDialog = h(AnalysisApplyDialog, { ...common, analysis, doc, key: "analysis-apply" })
       }
 
       return h(React.Fragment, null,
@@ -924,6 +1045,7 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
+      clientContext = ctx
       if (typeof document !== "undefined" && !document.getElementById("dsh-rule-context-style")) {
         const style = document.createElement("style")
         style.id = "dsh-rule-context-style"
@@ -938,7 +1060,7 @@ window.__ModuleLoader__.load({
       }, RuleContextSection))
     }
 
-    const inject = ["slots"]
+    const inject = ["slots", "uiWorkspace"]
     exports.apply = apply
     exports.inject = inject
     return module.exports
