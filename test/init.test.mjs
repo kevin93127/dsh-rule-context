@@ -65,12 +65,16 @@ test('有旧规则时自动创建分类会话，且只允许该会话提交', ()
   const ctx = {
     logger: { info() {}, warn() {} },
     effect(fn) { return fn() },
+    on() { return () => {} },
     webServer: { register() { return () => {} } },
     tools: { register(tool) { calls.tools.push(tool) } },
     sessionController: {
       async create(request) { calls.create.push(request); return { sessionId: 'init-session' } },
       async rename(request) { calls.rename.push(request) },
-      async prompt(request) { calls.prompt.push(request) },
+      async prompt(request, signal) {
+        assert.equal(typeof signal?.throwIfAborted, 'function')
+        calls.prompt.push(request)
+      },
     },
   }
   plugin.apply(ctx)

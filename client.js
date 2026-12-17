@@ -68,20 +68,49 @@ window.__ModuleLoader__.load({
 .rcx-diff-add { color:var(--dsw-alias-state-success-primary); }
 .rcx-budget-over { color:var(--dsw-alias-state-warn-label); }
 .rcx-actions { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.rcx-scope-row { display:flex; flex-wrap:wrap; align-items:flex-end; gap:10px; }
+.rcx-scope-select { flex:1; min-width:220px; max-width:420px; }
+.rcx-candidates { padding:0 14px 10px; }
+.rcx-candidates summary { cursor:pointer; }
+.rcx-candidate-list { display:flex; flex-direction:column; gap:6px; }
+.rcx-candidate-actions { padding:0 14px 12px; }
+.rcx-candidate { display:flex; align-items:flex-start; gap:8px; font-size:13px; line-height:20px; cursor:pointer; }
+.rcx-candidate input { margin-top:3px; }
+.rcx-candidate-path { overflow-wrap:anywhere; }
+.rcx-candidate-size { color:var(--dsw-alias-label-tertiary); }
+.rcx-analysis { display:flex; flex-direction:column; gap:8px; padding:12px 14px; }
+.rcx-analysis-head { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.rcx-analysis-title { margin:0; font-size:14px; font-weight:600; }
+.rcx-analysis-body { display:flex; flex-direction:column; gap:8px; }
+.rcx-analysis-summary { margin:0; font-size:13px; line-height:20px; }
+.rcx-finding { display:flex; flex-direction:column; gap:4px; padding:10px 12px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm); }
+.rcx-finding-head { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.rcx-tag { font-size:12px; line-height:18px; padding:0 6px; border-radius:999px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); }
+.rcx-finding-meta { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
+.rcx-issue-list { margin:6px 0 0; padding-left:20px; }
+.rcx-issue { font-size:12px; line-height:20px; color:var(--dsw-alias-label-secondary); }
+.rcx-quickcheck { font-size:12px; line-height:20px; }
 @media (max-width: 640px) {
   .rcx-toolbar { align-items:flex-start; }
   .rcx-modal.rcx-modal { width:100%; }
 }
 `
 
-    function apiUrl() {
-      return new URL("api/rule-context", document.baseURI).href
+    function apiUrl(scope) {
+      const url = new URL("api/rule-context", document.baseURI)
+      if (scope && scope.kind === "project") {
+        url.searchParams.set("scope", "project")
+        url.searchParams.set("workspace", scope.workspacePath)
+        url.searchParams.set("title", scope.workspaceTitle || "")
+      }
+      return url.href
     }
 
-    async function apiRequest(action) {
+    async function apiRequest(action, scope) {
+      const url = apiUrl(scope)
       let response
       try {
-        response = await fetch(apiUrl(), action
+        response = await fetch(url, action
           ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(action) }
           : { method: "GET", cache: "no-store", headers: { Accept: "application/json" } })
       } catch (error) {
@@ -136,6 +165,13 @@ window.__ModuleLoader__.load({
     }
 
     const L0_BUDGET = 12000
+    const ANALYSIS_KIND_LABELS = {
+      duplicate: "重复",
+      conflict: "冲突",
+      redundant: "冗余 / 非必要细节",
+      routing: "分类与路由",
+      other: "其他",
+    }
 
     function RuleEditorDialog({ dialog, categories, l0Chars, busy, error, onClose, onSubmit }) {
       const editing = dialog.mode === "edit"
@@ -423,30 +459,41 @@ window.__ModuleLoader__.load({
       const [dialog, setDialog] = useState(null)
       const [history, setHistory] = useState([])
       const [query, setQuery] = useState("")
+      const [scope, setScope] = useState({ kind: "global" })
+      const [workspaces, setWorkspaces] = useState([])
+      const [candidates, setCandidates] = useState([])
+      const [pickedCandidates, setPickedCandidates] = useState(() => new Set())
+      const [analysis, setAnalysis] = useState(null)
+      const [quickCheck, setQuickCheck] = useState(null)
 
       const reload = useCallback(async () => {
         setLoading(true)
         setLoadError("")
         try {
-          const payload = await apiRequest(null)
+          const payload = await apiRequest(null, scope)
           setDoc(payload.document)
           setPaths(payload.paths)
           setHistory(payload.history || [])
+          if (Array.isArray(payload.workspaces)) setWorkspaces(payload.workspaces)
+          setCandidates(Array.isArray(payload.candidates) ? payload.candidates : [])
+          setAnalysis(payload.analysis ?? null)
+          setQuickCheck(payload.quickCheck ?? null)
         } catch (err) {
           setLoadError(err.message || String(err))
         } finally {
           setLoading(false)
         }
-      }, [])
+      }, [scope])
 
       useEffect(() => { void reload() }, [reload])
 
       const initializationPending = doc?.initialization?.status === "pending"
+      const analysisRunning = analysis?.status === "running"
       useEffect(() => {
-        if (!initializationPending) return undefined
+        if (!initializationPending && !analysisRunning) return undefined
         const timer = setInterval(() => { void reload() }, 3000)
         return () => clearInterval(timer)
-      }, [initializationPending, reload])
+      }, [initializationPending, analysisRunning, reload])
 
       useEffect(() => {
         if (!notice) return undefined
@@ -454,17 +501,19 @@ window.__ModuleLoader__.load({
         return () => clearTimeout(timer)
       }, [notice])
 
-      async function submitAction(action) {
+      async function submitAction(action, successText = "已保存") {
         setBusy(true)
         setError("")
         setNotice("")
         try {
-          const payload = await apiRequest({ ...action, expectedRevision: doc ? doc.revision : undefined })
+          const payload = await apiRequest({ ...action, expectedRevision: doc ? doc.revision : undefined }, scope)
           setDoc(payload.document)
           setPaths(payload.paths)
           setHistory(payload.history || [])
+          setAnalysis(payload.analysis ?? null)
+          setQuickCheck(payload.quickCheck ?? null)
           setDialog(null)
-          setNotice("已保存")
+          setNotice(successText)
         } catch (err) {
           setError(err.message || String(err))
           if (err && err.status === 409) await reload()
@@ -493,6 +542,30 @@ window.__ModuleLoader__.load({
         })
       }
 
+      function changeScope(value) {
+        if (value === "__global") {
+          if (scope.kind === "global") return
+          setScope({ kind: "global" })
+        } else {
+          const workspace = workspaces.find(item => item.path === value)
+          if (!workspace) return
+          setScope({ kind: "project", workspacePath: workspace.path, workspaceTitle: workspace.title })
+        }
+        setDoc(null)
+        setLoading(true)
+        setLoadError("")
+        setCandidates([])
+        setPickedCandidates(new Set())
+        setExpanded(new Set())
+        setHistory([])
+        setAnalysis(null)
+        setQuickCheck(null)
+        setDialog(null)
+        setQuery("")
+        setError("")
+        setNotice("")
+      }
+
       if (loading && !doc) {
         return h("div", { className: "rcx-section" },
           h("h2", { className: "rcx-heading" }, "规则管理"),
@@ -519,6 +592,39 @@ window.__ModuleLoader__.load({
       const l1 = allL1.filter(ruleHit)
       const visibleCategories = categories.filter(cat => textHit(cat.name) || textHit(cat.description) || textHit(cat.examples) || l1.some(rule => rule.categoryId === cat.id))
       const l0Chars = allL0.reduce((total, rule) => total + String(rule.title ?? "").length + String(rule.content ?? "").length, 0)
+      const importedSources = new Set(Array.isArray(doc.sources) ? doc.sources : [])
+
+      function analysisGateReason() {
+        if (doc.initialization?.status === "pending") {
+          return "规则初始化尚未完成，当前范围还没有结构化的 L0/L1 规则，一键解析暂不可用。请等待自动分类完成，或先取消自动分类后手工新增 L0/L1 规则。"
+        }
+        if (rules.length === 0) {
+          if (scope.kind === "project") {
+            const hasCandidates = candidates.some(item => !importedSources.has(item.relative))
+            return hasCandidates
+              ? "当前项目级规则库还是空的，还没有按 L0/L1 结构化的规则，一键解析暂不可用。请先在上方「项目级候选指令文件」中勾选文件并点击「导入所选文件为 L0 规则」，导入后再使用。"
+              : "当前项目级规则库还是空的，还没有按 L0/L1 结构化的规则，一键解析暂不可用。请先手工新增项目级 L0/L1 规则后再使用。"
+          }
+          return "当前用户级规则库还是空的，还没有按 L0/L1 结构化的规则，一键解析暂不可用。请先完成初始化或手工新增 L0/L1 规则后再使用。"
+        }
+        return ""
+      }
+      const analysisGate = analysisGateReason()
+
+      function toggleCandidate(relative) {
+        setPickedCandidates(current => {
+          const next = new Set(current)
+          if (next.has(relative)) next.delete(relative)
+          else next.add(relative)
+          return next
+        })
+      }
+
+      function importPicked() {
+        if (pickedCandidates.size === 0) return
+        void submitAction({ action: "project.import", files: [...pickedCandidates] })
+        setPickedCandidates(new Set())
+      }
 
       function openRuleEditor(mode, rule, level, categoryId) {
         openDialog({ kind: "rule", mode, rule, level, categoryId })
@@ -633,6 +739,67 @@ window.__ModuleLoader__.load({
         )
       }
 
+      function renderAnalysis() {
+        if (!analysis) {
+          return h("div", { className: "rcx-card rcx-analysis" },
+            h("h3", { className: "rcx-analysis-title" }, "规则解析"),
+            h("p", { className: "rcx-desc" }, "「一键解析」会新建一个本地 DSH 分析会话，只读分析当前范围的规则，并提交结构化的重复、冲突、冗余与分类问题报告。不会自动修改任何规则。"),
+            analysisGate ? h("p", { className: "rcx-hint", id: "rcx-analysis-gate", role: "status" }, analysisGate) : null,
+          )
+        }
+        const stale = Number.isFinite(analysis.revision) && analysis.revision !== (Number.isFinite(doc.revision) ? doc.revision : 0)
+        const report = analysis.report
+        const statusName = analysis.status === "running" ? "进行中" : analysis.status === "done" ? "已完成" : analysis.status === "failed" ? "失败" : String(analysis.status || "未知")
+        return h("div", { className: "rcx-card rcx-analysis", role: "region", "aria-label": "规则解析" },
+          h("div", { className: "rcx-analysis-head" },
+            h("h3", { className: "rcx-analysis-title" }, "规则解析 · " + statusName),
+            h("span", { className: "rcx-count" }, "revision " + analysis.revision),
+            stale ? h("span", { className: "rcx-tag rcx-budget-over" }, "已过期") : null,
+          ),
+          analysisGate ? h("p", { className: "rcx-hint", id: "rcx-analysis-gate", role: "status" }, analysisGate) : null,
+          analysis.status === "running" ? h("p", { className: "rcx-desc" }, "已创建一个新的本地解析会话，正在分析规则。完成后本卡片会自动刷新；也可以稍后回来查看。") : null,
+          analysis.status === "failed" ? h("p", { className: "rcx-error", role: "alert" }, analysis.error || "规则解析失败，请重新点击「一键解析」。") : null,
+          analysis.status === "done" && report
+            ? h("div", { className: "rcx-analysis-body" },
+              h("p", { className: "rcx-analysis-summary" }, "结论：" + (report.summary || "")),
+              Array.isArray(report.findings) && report.findings.length > 0
+                ? report.findings.map((finding, index) => h("div", { className: "rcx-finding", key: "finding-" + index },
+                  h("div", { className: "rcx-finding-head" },
+                    h("span", { className: "rcx-tag" }, ANALYSIS_KIND_LABELS[finding.kind] || finding.kind),
+                    h("span", { className: "rcx-finding-meta" }, "涉及规则：" + (finding.ruleIds || []).join("、")),
+                  ),
+                  h("p", { className: "rcx-desc" }, "问题：" + (finding.description || "")),
+                  h("p", { className: "rcx-desc" }, "证据：" + (finding.evidence || "")),
+                  h("p", { className: "rcx-desc" }, "建议：" + (finding.suggestion || "")),
+                ))
+                : h("p", { className: "rcx-desc" }, "未发现需要处理的问题。"),
+              Array.isArray(report.uncertainties) && report.uncertainties.length > 0
+                ? h("div", null,
+                  h("p", { className: "rcx-label" }, "未确认"),
+                  h("ul", { className: "rcx-issue-list" }, report.uncertainties.map((item, index) => h("li", { className: "rcx-issue", key: "uncertainty-" + index }, item))),
+                )
+                : null,
+              stale
+                ? h("p", { className: "rcx-hint" }, "规则已变更，此报告对应旧 revision，请重新点击「一键解析」。")
+                : h("div", { className: "rcx-actions" },
+                  h(Button, { size: "sm", variant: "primary", disabled: busy, onClick: () => { void submitAction({ action: "analysis.draft" }, "已请求生成优化稿") } }, "按解析结果生成优化稿"),
+                  h("span", { className: "rcx-hint" }, "只读：让解析会话在对话中展示优化稿，不会自动修改规则。"),
+                ),
+            )
+            : null,
+        )
+      }
+
+      function renderQuickCheck() {
+        if (!quickCheck) return null
+        const issues = Array.isArray(quickCheck.issues) ? quickCheck.issues : []
+        if (issues.length === 0) return h("p", { className: "rcx-hint" }, "本地快检：未发现明显问题。")
+        return h("details", { className: "rcx-quickcheck" },
+          h("summary", { className: "rcx-label" }, "本地快检发现 " + issues.length + " 项"),
+          h("ul", { className: "rcx-issue-list" }, issues.map((issue, index) => h("li", { className: "rcx-issue", key: "issue-" + index }, issue.message))),
+        )
+      }
+
       let activeDialog = null
       if (dialog) {
         const common = { busy, error, onClose: closeDialog, onSubmit: submitAction }
@@ -646,7 +813,60 @@ window.__ModuleLoader__.load({
       return h(React.Fragment, null,
         h("div", { className: "rcx-section" },
           h("h2", { className: "rcx-heading" }, "规则管理"),
-          h("p", { className: "rcx-intro" }, "每次会话自动加载 L0 规则底座。L1 的任务分类规则不预载：主代理判断任务类型后，按底座的「任务分类路由」调用 rule_context_load 按需加载。"),
+          h("p", { className: "rcx-intro" }, "用户全局规则与项目级规则都按「L0 规则底座 + L1 任务分类」管理：每次会话自动加载当前范围的 L0；L1 规则不预载，而是按底座的「任务分类路由」调用 rule_context_load 按需加载。也可以用「一键解析」对已按 L0/L1 结构化的当前范围规则做只读分析并给出优化建议。"),
+          h("div", { className: "rcx-scope-row" },
+            h("label", { className: "rcx-field rcx-scope-select" },
+              h("span", { className: "rcx-label" }, "管理范围"),
+              h("select", {
+                className: "rcx-select",
+                value: scope.kind === "project" ? scope.workspacePath : "__global",
+                "aria-label": "规则管理范围",
+                onChange: event => changeScope(event.target.value),
+                disabled: busy,
+              },
+                h("option", { value: "__global" }, "用户全局规则"),
+                workspaces.map(workspace => h("option", { key: workspace.path, value: workspace.path },
+                  "项目级 · " + workspace.title + " · " + workspace.path)),
+              ),
+            ),
+            h("p", { className: "rcx-hint" }, scope.kind === "project"
+              ? "项目级规则只归属于这个工作区的会话；原项目的 AGENTS.md 等文件不会被改写。"
+              : "全局规则对所有会话生效；不改写任何工作区的 AGENTS.md。"),
+          ),
+          scope.kind === "project" ? h("div", { className: "rcx-card" },
+            h("div", { className: "rcx-card-head" },
+              h("h3", { className: "rcx-cat-title" }, "项目级候选指令文件",
+                h("span", { className: "rcx-count" }, candidates.length + " 个")),
+              h("p", { className: "rcx-desc" }, "扫描当前工作区的根目录和嵌套目录（跳过 .git、node_modules、构建目录等），发现 AGENTS.md / CLAUDE.md 等候选指令文件后，可按需导入。导入只读取内容，不修改原文件。"),
+            ),
+            h("details", { className: "rcx-candidates", open: candidates.length > 0 && rules.length === 0 },
+              h("summary", { className: "rcx-label" }, candidates.length > 0 ? "查看并选择候选文件" : "未发现候选文件"),
+              candidates.length > 0 ? h("div", { className: "rcx-candidate-list" },
+                candidates.map(item => {
+                  const imported = importedSources.has(item.relative)
+                  return h("label", { key: item.relative, className: "rcx-candidate" },
+                    h("input", {
+                      type: "checkbox",
+                      checked: imported || pickedCandidates.has(item.relative),
+                      disabled: imported || busy,
+                      onChange: () => toggleCandidate(item.relative),
+                    }),
+                    h("span", { className: "rcx-candidate-path" }, item.relative),
+                    h("span", { className: "rcx-candidate-size" }, item.size + " B" + (imported ? " · 已导入" : "")),
+                  )
+                }),
+              ) : null,
+            ),
+            candidates.length > 0 ? h("div", { className: "rcx-actions rcx-candidate-actions" },
+              h(Button, {
+                size: "sm",
+                variant: "primary",
+                disabled: busy || pickedCandidates.size === 0,
+                onClick: importPicked,
+              }, busy ? "导入中…" : "导入所选文件为 L0 规则（" + pickedCandidates.size + "）"),
+              h("span", { className: "rcx-hint" }, "按 Markdown 标题切块为 L0 规则，导入后可继续编辑或降级为 L1。"),
+            ) : null,
+          ) : null,
           initializationPending ? h(React.Fragment, null,
             h("p", { className: "rcx-intro", role: "status" }, "首次初始化正在进行：原 AGENTS.md 已备份并临时整份保留为一条 L0，自动分类会话正在运行；提交后本页会自动刷新。"),
             h("div", { className: "rcx-actions" },
@@ -666,6 +886,8 @@ window.__ModuleLoader__.load({
             h("span", null, "L1 规则 " + allL1.length + " 条"),
             notice ? h("span", { className: "rcx-notice", role: "status" }, notice) : null,
           ),
+          renderAnalysis(),
+          renderQuickCheck(),
           h("div", { className: "rcx-tabs", role: "tablist", "aria-label": "规则分级" },
             h("button", { type: "button", role: "tab", "aria-selected": tab === "L0", "data-active": tab === "L0", className: "rcx-tab", onClick: () => setTab("L0") }, "L0 规则底座"),
             h("button", { type: "button", role: "tab", "aria-selected": tab === "L1", "data-active": tab === "L1", className: "rcx-tab", onClick: () => setTab("L1") }, "L1 任务分类"),
@@ -680,6 +902,14 @@ window.__ModuleLoader__.load({
               }),
             ),
             query ? h(Button, { size: "sm", variant: "ghost", onClick: () => setQuery("") }, "清空搜索") : null,
+            h(Button, {
+              size: "sm",
+              variant: "outline",
+              disabled: busy || analysis?.status === "running" || Boolean(analysisGate),
+              title: analysisGate || undefined,
+              "aria-describedby": analysisGate ? "rcx-analysis-gate" : undefined,
+              onClick: () => { void submitAction({ action: "analysis.start" }, "已发起规则解析会话") },
+            }, analysis?.status === "running" ? "解析中…" : "一键解析"),
             h(Button, { size: "sm", variant: "outline", onClick: () => openDialog({ kind: "history" }) }, "历史版本 · revision " + (Number.isFinite(doc.revision) ? doc.revision : 0)),
           ),
           loadError ? h("p", { className: "rcx-error", role: "alert" }, loadError) : null,

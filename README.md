@@ -1,13 +1,14 @@
 # dsh-rule-context
 
-为 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) 提供用户级规则管理的插件：把每次会话都必须遵守的 **L0 规则底座**与按任务类型加载的 **L1 任务分类规则**分开，避免把所有规则一次性注入上下文。
+为 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) 提供用户级与项目级规则管理的插件：把每次会话都必须遵守的 **L0 规则底座**与按任务类型加载的 **L1 任务分类规则**分开，避免把所有规则一次性注入上下文；并支持规则管理、历史版本、项目级候选导入与一键只读解析。
 
 ## 功能
 
-- **规则管理设置页**：设置 → 规则管理。可按 L0 规则底座、L1 任务分类查看规则。
+- **规则管理设置页**：设置 → 规则管理。可选择「用户全局规则」或某个工作区的「项目级规则」，按 L0 规则底座、L1 任务分类查看规则。
+- **项目级规则**：按工作区管理；工作区根目录和嵌套目录中的 `AGENTS.md` / `CLAUDE.md` / `AGENTS.local.md` / `CLAUDE.local.md` 会列为候选，显式勾选后按 Markdown 标题块导入为项目级 L0 规则。**只读取这些文件，不会改写它们**。项目级 L0 在该工作区会话的首步自动注入；L1 用 `rule_context_load` 的 `scope: "project"` 按需加载。
 - **完整管理操作**：新增、编辑、删除规则；新增、编辑、删除任务分类；L1 提升为 L0、L0 降级为 L1（降级时必须选择任务分类）。
 - **自动生成 L0 底座**：规则保存在 `$DSH_HOME/rules/rules.json`，每次保存都会同步生成 `$DSH_HOME/AGENTS.md`。
-- **按需加载 L1**：主代理先读取底座中的「任务分类路由」，再调用 `rule_context_load` 加载命中的分类。可一次加载多个相关分类。
+- **按需加载 L1**：主代理先读取底座中的「任务分类路由」，再调用 `rule_context_load` 加载命中的分类。可一次加载多个相关分类；项目级规则传入 `scope: "project"`，按当前会话的 `cwd` 匹配工作区。
 - **首次下载自动初始化**：没有规则数据时，插件会自动初始化；若机器上已有旧 `AGENTS.md`，会先备份并自动发起一个本地分类会话，把旧规则分到 L0 与各个 L1 分类。
 - **并发保护与历史恢复**：保存时带 `expectedRevision`；过期返回 409 并刷新当前规则。每次变更前保存快照，可在设置页「历史版本」中恢复（保留最近 30 份）。
 - **初始化兜底**：自动分类超过 10 分钟未提交会转为兜底状态；设置页可重试自动分类或取消。取消后旧规则仍完整保留为一条 L0。
@@ -15,6 +16,7 @@
 - **加载审计与去重**：同一会话对同一 revision 已加载的分类不会重复返回正文，日志写入 `rules/load-log.jsonl`；上下文被压缩后可用 `force: true` 重新加载。
 - **路由示例与评测集**：分类可填「适用示例」，会进入底座路由与 L1 加载文本；`docs/routing-eval.json` 提供 28 条中文路由评测用例。
 - **搜索、预算与预览**：设置页可按标题/正文/分类搜索；L0 页显示字数与 12000 字建议预算；编辑规则时显示增删行预览。
+- **一键解析**：设置页点击「一键解析」会新建一个本地 DSH 分析会话，对当前范围的规则做只读分析，并提交结构化的重复、冲突、冗余、分类与路由问题报告；同时展示本地快检结果。插件只展示建议，不自动改规则；报告完成后可点击「按解析结果生成优化稿」，让原解析会话在对话中给出优化稿。一键解析只对已按 L0/L1 结构化的范围开放：空规则库或初始化尚未完成时会禁用按钮并提示先导入或初始化，服务端也会返回 409（`RULE_CONTEXT_NOT_STRUCTURED`）。
 - 本插件不再需要原先每 8 回合重申整份规则的 `rule-reminder`；`rules/load-log.jsonl` 会记录按需加载历史。
 
 ## 安装
@@ -54,10 +56,15 @@ dsh plugin --profile <profile> add dsh-rule-context
 
 | 路径 | 用途 |
 | --- | --- |
-| `$DSH_HOME/rules/rules.json` | 唯一规则数据源（分类、规则、revision、初始化状态） |
+| `$DSH_HOME/rules/rules.json` | 用户全局规则唯一数据源（分类、规则、revision、初始化状态） |
 | `$DSH_HOME/AGENTS.md` | 自动生成的 L0 底座，请勿手工编辑 |
+| `$DSH_HOME/rules/projects/<hash>.json` | 工作区项目级规则数据源（按工作区路径 sha1 前 12 位命名） |
+| `$DSH_HOME/rules/projects/<hash>.md` | 项目级 L0 底座生成文本（只用于展示，不改写工作区的 AGENTS.md） |
+| `$DSH_HOME/rules/projects/<hash>.history.json` | 该工作区的项目级规则历史快照 |
 | `$DSH_HOME/rules/.initialization.json` | 首次初始化的临时分类状态，完成后删除 |
 | `$DSH_HOME/rules/history.json` | 最近 30 份变更前快照（历史版本恢复） |
+| `$DSH_HOME/rules/analysis.json` | 用户全局规则最近一次一键解析的快照、状态与报告 |
+| `$DSH_HOME/rules/projects/<hash>.analysis.json` | 对应工作区项目级规则最近一次一键解析的快照、状态与报告 |
 | `$DSH_HOME/rules/load-log.jsonl` | `rule_context_load` 的会话加载审计日志（JSONL） |
 | `$DSH_HOME/rules/backup/` | 旧规则、外部改动 AGENTS.md 的备份 |
 
@@ -77,13 +84,21 @@ dsh plugin --profile <profile> add dsh-rule-context
    { "categories": ["code-change", "frontend"], "force": true }
    ```
 
+5. 在某个工作区的会话中加载该工作区的项目级 L1 规则：
+
+   ```json
+   { "categories": ["项目分类 id"], "scope": "project" }
+   ```
+
+   工具用当前会话的 `agent.session.header.cwd` 匹配已登记工作区（取最长路径前缀）。项目级 L0 由插件在会话首步自动注入。
+
 ## 开发
 
 ```bash
 npm test
 ```
 
-测试包含初始化、revision 冲突、历史恢复、超时状态、加载去重、外部修改备份、HTTP API 与路由评测集校验。
+测试包含初始化、revision 冲突、历史恢复、超时状态、加载去重、外部修改备份、HTTP API、项目级存储/候选/导入/注入、一键解析报告与门禁，以及路由评测集校验。
 
 路由评测的使用与判定口径见 [`docs/routing-eval.md`](./docs/routing-eval.md)。
 

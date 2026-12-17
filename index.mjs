@@ -3,10 +3,11 @@
  *
  * 单一数据源是 $DSH_HOME/rules/rules.json。本插件只负责维护该文件、生成 L0 底座与响应设置页请求。
  */
-import { randomUUID } from 'node:crypto'
-import { appendFile, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 
 export const name = 'rule-context'
 export const inject = ['tools', 'webServer', 'sessionController']
@@ -15,24 +16,61 @@ const API_PATH = '/api/rule-context'
 const MAX_BODY = 4 * 1024 * 1024
 const HISTORY_LIMIT = 30
 const INIT_TIMEOUT_MS = 10 * 60 * 1000
+const ANALYSIS_TIMEOUT_MS = 15 * 60 * 1000
+const L0_BUDGET = 12000
+const ANALYSIS_KINDS = new Set(['duplicate', 'conflict', 'redundant', 'routing', 'other'])
 const GENERATED_NOTICE = '<!-- 本文件由 DSH 规则管理插件（rule-context）依据 rules/rules.json 自动生成；请勿手工编辑，改动会被下次保存覆盖。 -->'
 const LEGACY_RULE_TITLE = '原有规则（自动导入）'
 let hostContext = null
 let initializing = null
 const loadedBySession = new Map()
+const projectInjected = new WeakMap()
 let loadLogWrite = Promise.resolve()
+const scopeStorage = new AsyncLocalStorage()
+const GLOBAL_SCOPE = Object.freeze({ kind: 'global' })
+const INSTRUCTION_FILES = new Set(['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 'CLAUDE.local.md'])
+const SKIPPED_DIRECTORIES = new Set(['.git', 'node_modules', '.venv', 'venv', 'dist', 'build', '.next', 'out', 'coverage', 'target', 'obj', 'bin'])
 
 function dshHome() {
   return process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
 }
 
+function normalizeWorkspacePath(value) {
+  return String(value ?? '').replaceAll('\\', '/').replace(/\/+$/, '')
+}
+
+function workspaceKey(value) {
+  return createHash('sha1').update(normalizeWorkspacePath(value).toLowerCase()).digest('hex').slice(0, 12)
+}
+
+function currentScope() {
+  const scope = scopeStorage.getStore()
+  return scope?.kind === 'project' ? scope : GLOBAL_SCOPE
+}
+
+function projectPaths(workspacePath) {
+  const directory = join(dshHome(), 'rules', 'projects')
+  const key = workspaceKey(workspacePath)
+  return {
+    data: join(directory, `${key}.json`),
+    agents: join(directory, `${key}.md`),
+    initState: join(directory, `${key}.initialization.json`),
+    history: join(directory, `${key}.history.json`),
+    analysis: join(directory, `${key}.analysis.json`),
+    loadLog: join(dshHome(), 'rules', 'load-log.jsonl'),
+    key,
+  }
+}
+
 function rulePaths() {
+  if (currentScope().kind === 'project') return projectPaths(currentScope().workspacePath)
   const home = dshHome()
   return {
     data: join(home, 'rules', 'rules.json'),
     agents: join(home, 'AGENTS.md'),
     initState: join(home, 'rules', '.initialization.json'),
     history: join(home, 'rules', 'history.json'),
+    analysis: join(home, 'rules', 'analysis.json'),
     loadLog: join(home, 'rules', 'load-log.jsonl'),
   }
 }
@@ -52,13 +90,19 @@ function ruleSort(a, b) {
 
 /** 把规则数据编译为每次会话自动加载的 L0 底座文件。导出供测试与自检使用。 */
 export function compileAgents(doc) {
+  const project = currentScope().kind === 'project'
   const rules = Array.isArray(doc.rules) ? doc.rules : []
   const cats = Array.isArray(doc.categories) ? doc.categories : []
   const l0 = rules.filter(rule => rule.level === 'L0').slice().sort(ruleSort)
+  const heading = project
+    ? ['# 项目级规则 · L0 规则底座', doc.workspaceTitle].filter(Boolean).join(' · ')
+    : '# 用户全局任务准则 · L0 规则底座'
   const lines = [
-    GENERATED_NOTICE,
+    project
+      ? '<!-- 本文件由 DSH 规则管理插件（rule-context）依据项目级规则数据自动生成；请勿手工编辑，改动会被下次保存覆盖。 -->'
+      : GENERATED_NOTICE,
     '',
-    '# 用户全局任务准则 · L0 规则底座',
+    heading,
     '',
     '本文件在每次会话自动加载。L1 任务分类规则不在本文件中：完成初步任务判断后，从下方「任务分类路由」选择命中的分类，并调用 `rule_context_load` 工具加载对应规则；可同时加载多个分类。',
     '',
@@ -71,7 +115,7 @@ export function compileAgents(doc) {
   if (cats.length === 0) {
     lines.push('当前没有配置 L1 任务分类；只按 L0 底座执行。')
   } else {
-    lines.push('先判断本次任务类型。命中分类后，调用 `rule_context_load` 工具并传入对应的分类 id。')
+    lines.push(`先判断本次任务类型。命中分类后，调用 \`rule_context_load\` 工具并传入对应的分类 id${project ? '，并传入 scope: "project"' : ''}。`)
     lines.push('')
     for (const cat of cats) {
       lines.push(`- \`${cat.id}\` **${cat.name}**：${oneLine(cat.description)}`)
@@ -81,13 +125,14 @@ export function compileAgents(doc) {
     lines.push('')
     lines.push('可以多选并多次调用，例如改前端页面时加载 `code-change` 与 `frontend`，SQL 慢查询排查时加载 `troubleshooting` 与 `sql-optimization`。只加载与本次任务相关的分类；任务范围变化时再补载。')
     const first = cats.find(cat => rules.some(rule => rule.level === 'L1' && rule.categoryId === cat.id)) || cats[0]
-    lines.push('', `调用示例：\`rule_context_load({ "categories": ["${first.id}"] })\``)
+    lines.push('', `调用示例：\`rule_context_load({ "categories": ["${first.id}"]${project ? ', "scope": "project"' : ''} })\``)
   }
   return lines.join('\n').trimEnd() + '\n'
 }
 
 /** 把选中的 L1 分类规则渲染成返回文本。 */
 export function loadRulesText(doc, categoryIds) {
+  const project = currentScope().kind === 'project'
   const ids = Array.isArray(categoryIds) ? categoryIds.filter(id => typeof id === 'string' && id.trim() !== '').map(id => id.trim()) : []
   const wanted = [...new Set(ids)]
   const cats = Array.isArray(doc.categories) ? doc.categories : []
@@ -101,7 +146,7 @@ export function loadRulesText(doc, categoryIds) {
     return `${prefix}可加载的分类：${available}。未加载任何 L1 规则，仅遵守 L0 底座。`
   }
   const lines = [
-    '# L1 任务分类规则（按需加载）',
+    project ? '# 项目级 L1 任务分类规则（按需加载）' : '# L1 任务分类规则（按需加载）',
     '',
     '以下为本次按需加载的 L1 规则。L0 规则底座仍然生效；未加载的分类规则不适用。',
     '',
@@ -125,9 +170,10 @@ export function loadRulesText(doc, categoryIds) {
   return lines.join('\n')
 }
 
-function fail(message, status = 400) {
+function fail(message, status = 400, code = null) {
   const error = new Error(message)
   error.status = status
+  if (code) error.code = code
   throw error
 }
 
@@ -499,7 +545,7 @@ async function startClassificationSession(state, ctx) {
       requestId: `rule-context-init-${randomUUID()}`,
       mode: 'queue',
       content: [{ type: 'text', text }],
-    })
+    }, new AbortController().signal)
     ctx.logger?.info?.(`rule-context: 已创建首次规则分类会话 ${sessionId}`)
   } catch (error) {
     ctx?.logger?.warn?.(`rule-context: 自动分类会话启动失败：${error?.message ?? error}`)
@@ -547,6 +593,22 @@ async function initializeStore() {
     await writeAtomic(initState, JsonText(state))
     if (hostContext) void startClassificationSession(state, hostContext)
   }
+  return doc
+}
+
+async function initializeProjectStore(scope) {
+  const now = new Date().toISOString()
+  const doc = {
+    version: 1,
+    revision: 0,
+    updatedAt: now,
+    workspacePath: scope.workspacePath,
+    workspaceTitle: scope.workspaceTitle || basename(scope.workspacePath),
+    categories: [],
+    rules: [],
+  }
+  await writeAtomic(rulePaths().data, JsonText(doc))
+  await writeAtomic(rulePaths().agents, compileAgents(doc))
   return doc
 }
 
@@ -688,6 +750,7 @@ export async function readStore() {
     text = await readFile(data, 'utf8')
   } catch (error) {
     if (error?.code === 'ENOENT') {
+      if (currentScope().kind === 'project') return await initializeProjectStore(currentScope())
       if (!initializing) {
         initializing = initializeStore().finally(() => { initializing = null })
       }
@@ -720,6 +783,301 @@ export async function saveStore(doc) {
 
 function JsonText(doc) {
   return JSON.stringify(doc, null, 2) + '\n'
+}
+
+function analysisScopeLabel() {
+  const scope = currentScope()
+  return scope.kind === 'project'
+    ? `项目级规则（${scope.workspaceTitle || basename(scope.workspacePath)}，${scope.workspacePath}）`
+    : '用户全局规则'
+}
+
+function analysisPublic(state) {
+  if (!state) return null
+  const { snapshot: _snapshot, ...rest } = state
+  return rest
+}
+
+async function readAnalysisState() {
+  let text
+  try {
+    text = await readFile(rulePaths().analysis, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    fail(`读取规则解析状态失败：${error?.message ?? error}`, 500)
+  }
+  let state
+  try {
+    state = JSON.parse(text)
+  } catch (error) {
+    fail(`规则解析状态不是有效 JSON：${error?.message ?? error}`, 500)
+  }
+  if (!isRecord(state)) fail('规则解析状态不是有效对象', 500)
+  return state
+}
+
+async function writeAnalysisState(state) {
+  await writeAtomic(rulePaths().analysis, JsonText(state))
+}
+
+function isAnalysisExpired(state, now = Date.now()) {
+  if (state?.status !== 'running') return false
+  const started = Date.parse(state?.startedAt ?? '')
+  return !Number.isFinite(started) || now - started >= ANALYSIS_TIMEOUT_MS
+}
+
+function expireAnalysis(state) {
+  return {
+    ...state,
+    status: 'failed',
+    finishedAt: new Date().toISOString(),
+    error: state?.error || '规则解析会话超过 15 分钟未提交报告，请重新解析。',
+  }
+}
+
+/** 本地快速自检：不调用模型，只检查确定性信号，供规则管理页展示。 */
+export function quickCheck(doc) {
+  const rules = Array.isArray(doc?.rules) ? doc.rules : []
+  const categories = Array.isArray(doc?.categories) ? doc.categories : []
+  const issues = []
+  const normalize = value => String(value ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+  const titleGroups = new Map()
+  const bodyGroups = new Map()
+  const numberGroups = new Map()
+  const pushGroup = (map, key, rule) => {
+    if (!key) return
+    if (!map.has(key)) map.set(key, [])
+    map.get(key).push(rule)
+  }
+  for (const rule of rules) {
+    pushGroup(titleGroups, normalize(rule.title), rule)
+    const body = normalize(rule.content)
+    if (body.length >= 12) pushGroup(bodyGroups, body, rule)
+    if (Number.isFinite(rule.number)) pushGroup(numberGroups, String(rule.number), rule)
+  }
+  const label = list => list.map(rule => `${rule.number != null ? `${rule.number}. ` : ''}${rule.title ?? rule.id}`).join('、')
+  for (const list of titleGroups.values()) {
+    if (list.length > 1) issues.push({ kind: 'duplicate-title', ruleIds: list.map(rule => rule.id), message: `标题重复：${label(list)}` })
+  }
+  for (const list of bodyGroups.values()) {
+    if (list.length > 1) issues.push({ kind: 'duplicate-body', ruleIds: list.map(rule => rule.id), message: `正文内容重复：${label(list)}` })
+  }
+  for (const list of numberGroups.values()) {
+    if (list.length > 1) issues.push({ kind: 'duplicate-number', ruleIds: list.map(rule => rule.id), message: `规则编号重复：${label(list)}` })
+  }
+  const knownCategories = new Set(categories.map(category => category.id))
+  const orphan = rules.filter(rule => rule.level === 'L1' && !knownCategories.has(rule.categoryId))
+  if (orphan.length > 0) issues.push({ kind: 'orphan-rule', ruleIds: orphan.map(rule => rule.id), message: `L1 规则找不到所属分类：${label(orphan)}` })
+  for (const category of categories) {
+    if (!rules.some(rule => rule.level === 'L1' && rule.categoryId === category.id)) {
+      issues.push({ kind: 'empty-category', ruleIds: [], message: `任务分类「${category.name ?? category.id}」还没有 L1 规则。` })
+    }
+  }
+  const l0 = rules.filter(rule => rule.level === 'L0')
+  const l0Chars = l0.reduce((sum, rule) => sum + String(rule.title ?? '').length + String(rule.content ?? '').length + 8, 0)
+  if (l0Chars > L0_BUDGET) issues.push({ kind: 'l0-budget', ruleIds: l0.map(rule => rule.id), message: `L0 规则约 ${l0Chars} 字，超过建议上限 ${L0_BUDGET} 字。` })
+  return {
+    issues,
+    stats: {
+      rules: rules.length,
+      l0: l0.length,
+      l1: rules.length - l0.length,
+      categories: categories.length,
+      l0Chars,
+      budget: L0_BUDGET,
+    },
+  }
+}
+
+function buildAnalysisPrompt(state) {
+  const scope = currentScope()
+  const lines = [
+    '你收到一条由 rule-context 插件发起的「规则一键解析」只读分析任务。',
+    `分析范围：${analysisScopeLabel()}；规则库 revision ${state.revision}。`,
+    `本次分析状态与规则快照保存在：${rulePaths().analysis}`,
+    '请先用 read 完整读取该 JSON，并且只分析其中的 snapshot。',
+    '',
+    '目标：找出随着规则长期积累而出现的上下文质量问题：',
+    '- duplicate：重复规则（内容重复、标题重复或覆盖范围相同）；',
+    '- conflict：规则之间互相矛盾；',
+    '- redundant：冗余、不必要的细节，或可以合并、精炼的规则；',
+    '- routing：分类、分级或路由问题（放错 L0/L1、分类描述不清、缺少适用示例等）；',
+    '- other：其他影响规则质量的问题。',
+    '',
+    '要求：',
+    '- 只读分析。不要修改任何文件，不要调用规则管理 API，也不要自动应用任何改动。',
+    '- 每条 finding 必须至少引用一条真实 rule id，并提供原文 evidence 和可执行的 suggestion。',
+    '- 没有把握的内容写入 uncertainties；不要编造。没有发现问题时 findings 可为空数组。',
+    '',
+    '完成后必须调用工具 rule_context_analysis_submit，参数结构：',
+    `{"analysisId":"${state.id}","summary":"不超过 300 字的结论","findings":[{"kind":"duplicate","ruleIds":["rule-..."],"evidence":"原文片段","description":"问题说明","suggestion":"建议"}],"uncertainties":["未确认的点"]}`,
+    '提交工具会保存报告并刷新规则管理页的解析结果。不要把分析结果只写在回复里。',
+  ]
+  if (scope.kind === 'project') lines.splice(3, 0, `工作区：${scope.workspaceTitle || basename(scope.workspacePath)}（${scope.workspacePath}）`)
+  return lines.join('\n')
+}
+
+async function startAnalysis(ctx, doc) {
+  const existing = await readAnalysisState()
+  if (existing?.status === 'running' && !isAnalysisExpired(existing)) fail('已有一个规则解析任务正在运行，请等待其完成。', 409)
+  if (existing?.status === 'running') await writeAnalysisState(expireAnalysis(existing))
+  if (doc.initialization?.status === 'pending') fail('规则初始化尚未完成，当前范围尚未形成 L0/L1 结构，暂不能一键解析。请先完成初始化或取消自动分类，再使用一键解析。', 409, 'RULE_CONTEXT_NOT_STRUCTURED')
+  if (!Array.isArray(doc.rules) || doc.rules.length === 0) fail('当前范围的规则尚未按 L0/L1 结构化，暂不能一键解析。请先导入或手工新增 L0/L1 规则，再使用一键解析。', 409, 'RULE_CONTEXT_NOT_STRUCTURED')
+  const scope = currentScope()
+  const now = new Date().toISOString()
+  const state = {
+    version: 1,
+    id: `analysis-${randomUUID()}`,
+    status: 'running',
+    revision: Number.isFinite(doc.revision) ? doc.revision : 0,
+    startedAt: now,
+    scope: scope.kind === 'project'
+      ? { kind: 'project', workspacePath: scope.workspacePath, workspaceTitle: scope.workspaceTitle || basename(scope.workspacePath) }
+      : { kind: 'global' },
+    snapshot: structuredClone(doc),
+    report: null,
+  }
+  await writeAnalysisState(state)
+  try {
+    if (typeof ctx?.sessionController?.create !== 'function' || typeof ctx?.sessionController?.prompt !== 'function') {
+      throw new Error('sessionController 服务不可用')
+    }
+    const cwd = scope.kind === 'project' ? scope.workspacePath : dshHome()
+    const created = await ctx.sessionController.create({ cwd })
+    const sessionId = created?.sessionId
+    if (typeof sessionId !== 'string' || sessionId === '') throw new Error('创建规则解析会话未返回 sessionId')
+    state.sessionId = sessionId
+    await writeAnalysisState(state)
+    const name = scope.kind === 'project' ? (scope.workspaceTitle || basename(scope.workspacePath)) : '全局'
+    try {
+      await ctx.sessionController.rename({ sessionId, title: `规则解析 · ${name} · revision ${state.revision}` })
+    } catch (error) {
+      ctx.logger?.warn?.(`rule-context: 规则解析会话重命名失败：${error?.message ?? error}`)
+    }
+    await ctx.sessionController.prompt({
+      sessionId,
+      requestId: `rule-context-analysis-${randomUUID()}`,
+      mode: 'queue',
+      content: [{ type: 'text', text: buildAnalysisPrompt(state) }],
+    }, new AbortController().signal)
+    ctx.logger?.info?.(`rule-context: 已创建规则解析会话 ${sessionId}`)
+    return state
+  } catch (error) {
+    state.status = 'failed'
+    state.finishedAt = new Date().toISOString()
+    state.error = `启动规则解析会话失败：${error?.message ?? error}`
+    await writeAnalysisState(state)
+    fail(state.error, 503)
+  }
+}
+
+function cleanAnalysisText(value, label, max = 4000) {
+  const text = cleanRequired(value, label)
+  if (text.length > max) fail(`${label}过长（最多 ${max} 字）`)
+  return text
+}
+
+/** 纯函数：校验分析会话提交的结构化报告。 */
+export function normalizeAnalysisReport(state, payload) {
+  if (!isRecord(payload)) fail('提交必须是一个对象')
+  if (payload.analysisId !== state.id) fail('analysisId 与当前规则解析任务不匹配', 409)
+  const summary = cleanAnalysisText(payload.summary, 'summary', 3000)
+  if (!Array.isArray(payload.findings)) fail('findings 必须是数组')
+  if (payload.findings.length > 100) fail('findings 最多 100 条')
+  const knownIds = new Set((state.snapshot?.rules ?? []).map(rule => rule.id))
+  const findings = payload.findings.map((item, index) => {
+    if (!isRecord(item)) fail(`findings[${index}] 必须是对象`)
+    const kind = String(item.kind ?? '')
+    if (!ANALYSIS_KINDS.has(kind)) fail(`findings[${index}].kind 必须是 duplicate、conflict、redundant、routing、other 之一`)
+    if (!Array.isArray(item.ruleIds) || item.ruleIds.length === 0) fail(`findings[${index}] 至少需要引用一条规则 id`)
+    const ruleIds = [...new Set(item.ruleIds.map(id => String(id)))]
+    if (ruleIds.some(id => !knownIds.has(id))) fail(`findings[${index}] 引用了本次快照中不存在的规则 id`)
+    return {
+      kind,
+      ruleIds,
+      evidence: cleanAnalysisText(item.evidence, `findings[${index}].evidence`, 4000),
+      description: cleanAnalysisText(item.description, `findings[${index}].description`, 4000),
+      suggestion: cleanAnalysisText(item.suggestion, `findings[${index}].suggestion`, 4000),
+    }
+  })
+  const rawUncertainties = payload.uncertainties ?? []
+  if (!Array.isArray(rawUncertainties)) fail('uncertainties 必须是数组')
+  const uncertainties = rawUncertainties.map((item, index) => cleanAnalysisText(item, `uncertainties[${index}]`, 2000))
+  return { summary, findings, uncertainties, submittedAt: new Date().toISOString() }
+}
+
+export function createAnalysisSubmitTool() {
+  return {
+    name: 'rule_context_analysis_submit',
+    description: '提交 rule-context 一键解析的结构化分析报告。只能由本次解析会话调用；提交前必须已完整读取状态文件中的 snapshot。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        analysisId: { type: 'string' },
+        summary: { type: 'string' },
+        findings: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              kind: { type: 'string', enum: [...ANALYSIS_KINDS] },
+              ruleIds: { type: 'array', items: { type: 'string' }, minItems: 1 },
+              evidence: { type: 'string' },
+              description: { type: 'string' },
+              suggestion: { type: 'string' },
+            },
+            required: ['kind', 'ruleIds', 'evidence', 'description', 'suggestion'],
+          },
+        },
+        uncertainties: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['analysisId', 'summary', 'findings'],
+    },
+    output: {
+      schema: { type: 'string' },
+      render(_args, value) {
+        return [{ type: 'text', text: String(value ?? '') }]
+      },
+    },
+    async execute(args, exec) {
+      const state = await readAnalysisState()
+      if (!state) fail('当前没有规则解析任务', 404)
+      if (state.status !== 'running') fail('当前没有进行中的规则解析任务', 409)
+      const sessionId = exec?.agent?.id
+      if (state.sessionId && sessionId && state.sessionId !== sessionId) fail('不能由其他会话提交此规则解析报告', 403)
+      const report = normalizeAnalysisReport(state, args)
+      state.status = 'done'
+      state.report = report
+      state.finishedAt = new Date().toISOString()
+      await writeAnalysisState(state)
+      return `规则解析报告已保存：共 ${report.findings.length} 条发现。规则管理页可查看详情。`
+    },
+  }
+}
+
+async function requestAnalysisDraft(ctx, doc) {
+  const state = await readAnalysisState()
+  if (!state || state.status !== 'done' || !state.report) fail('当前没有已完成的规则解析报告，请先运行一键解析', 409)
+  if (state.revision !== (Number.isFinite(doc.revision) ? doc.revision : 0)) fail('规则已变化，解析报告已过期，请重新解析', 409)
+  if (typeof state.sessionId !== 'string' || state.sessionId === '') fail('原规则解析会话不存在，无法生成优化稿，请重新解析', 409)
+  if (typeof ctx?.sessionController?.prompt !== 'function') fail('sessionController 服务不可用', 503)
+  const promptText = [
+    '请基于你刚才的规则解析报告，在对话中给出一份可直接替换的规则优化稿。',
+    `分析状态文件：${rulePaths().analysis}（里面包含 snapshot 与 report）。`,
+    '只展示建议，不要写文件，也不要修改任何规则。',
+    '请包括：按 finding 逐条说明的修改理由、需要修改的规则（用规则编号和标题标识）、以及完整的优化后规则正文。',
+  ].join('\n')
+  await ctx.sessionController.prompt({
+    sessionId: state.sessionId,
+    requestId: `rule-context-analysis-draft-${randomUUID()}`,
+    mode: 'queue',
+    content: [{ type: 'text', text: promptText }],
+  }, new AbortController().signal)
+  state.draftAt = new Date().toISOString()
+  await writeAnalysisState(state)
+  return state
 }
 
 async function syncAgents(doc, ctx) {
@@ -780,7 +1138,166 @@ function sameOrigin(req) {
   try { return new URL(origin).host === req.headers.host } catch { return false }
 }
 
+function normalizeWorkspaceRecord(raw, id) {
+  const path = normalizeWorkspacePath(raw?.path)
+  if (!path) return null
+  return {
+    id: raw?.id ?? id ?? null,
+    path,
+    title: String(raw?.title || basename(path)),
+    sessions: Array.isArray(raw?.sessionIds) ? raw.sessionIds.length : 0,
+  }
+}
+
+/** 工作区列表来自宿主 registry；宿主未挂载可选服务时，用其落盘的 workspace store 兜底。 */
+async function listWorkspaces(ctx) {
+  const found = new Map()
+  try {
+    const listed = typeof ctx?.workspaceRegistry?.list === 'function' ? await ctx.workspaceRegistry.list() : []
+    for (const raw of Array.isArray(listed) ? listed : []) {
+      const item = normalizeWorkspaceRecord(raw)
+      if (item) found.set(item.path.toLowerCase(), item)
+    }
+  } catch { /* 无 registry 时读 storage 兜底 */ }
+  if (found.size === 0) {
+    try {
+      const raw = JSON.parse(await readFile(join(dshHome(), 'storages', 'workspace.json'), 'utf8'))
+      const table = raw?.tables?.workspaces
+      if (isRecord(table)) {
+        for (const [id, entry] of Object.entries(table)) {
+          const item = normalizeWorkspaceRecord(entry, id)
+          if (item) found.set(item.path.toLowerCase(), item)
+        }
+      }
+    } catch { /* 没有工作区也只是空列表 */ }
+  }
+  return [...found.values()].sort((a, b) => a.title.localeCompare(b.title, 'zh-Hans-CN') || a.path.localeCompare(b.path))
+}
+
+function workspaceForCwd(cwd, workspaces) {
+  const current = normalizeWorkspacePath(cwd).toLowerCase()
+  if (!current) return null
+  let best = null
+  for (const workspace of workspaces) {
+    const root = normalizeWorkspacePath(workspace.path).toLowerCase()
+    if (!root) continue
+    if (current === root || current.startsWith(root.endsWith('/') ? root : `${root}/`)) {
+      if (!best || root.length > normalizeWorkspacePath(best.path).length) best = workspace
+    }
+  }
+  return best
+}
+
+async function resolveProjectScope(cwd, ctx) {
+  const workspace = workspaceForCwd(cwd, await listWorkspaces(ctx))
+  return workspace
+    ? { kind: 'project', workspacePath: workspace.path, workspaceTitle: workspace.title }
+    : null
+}
+
+function projectReminderText(doc, scope) {
+  return [
+    '<system-reminder>',
+    `项目级规则底座（项目：${scope.workspaceTitle || basename(scope.workspacePath)}；工作区：${scope.workspacePath}）：以下 L0 规则与分类路由由 rule-context 从项目级规则库自动注入，本会话需遵守。`,
+    '',
+    compileAgents(doc),
+    '</system-reminder>',
+  ].join('\n')
+}
+
+function projectUserMessage(text) {
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'rule-context', form: 'snapshot', sections: [{ name: '项目级 L0 规则底座', text }] },
+  }
+}
+
+async function scanInstructionCandidates(workspacePath, limit = 200) {
+  const root = normalizeWorkspacePath(workspacePath)
+  const found = []
+  async function visit(directory) {
+    if (found.length >= limit) return
+    let entries
+    try { entries = await readdir(directory, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      if (found.length >= limit) return
+      const absolute = join(directory, entry.name)
+      if (entry.isDirectory()) {
+        if (!SKIPPED_DIRECTORIES.has(entry.name)) await visit(absolute)
+      } else if (entry.isFile() && INSTRUCTION_FILES.has(entry.name)) {
+        try {
+          const info = await stat(absolute)
+          found.push({
+            absolute,
+            relative: relative(root, absolute).replaceAll('\\', '/'),
+            size: info.size,
+          })
+        } catch { /* 文件可能刚好被移除 */ }
+      }
+    }
+  }
+  await visit(root)
+  return found.sort((a, b) => a.relative.length - b.relative.length || a.relative.localeCompare(b.relative))
+}
+
+function scopeFromUrl(rawUrl) {
+  let url
+  try { url = new URL(rawUrl ?? '/', 'http://localhost') } catch { return GLOBAL_SCOPE }
+  if (url.searchParams.get('scope') !== 'project') return GLOBAL_SCOPE
+  const workspacePath = normalizeWorkspacePath(url.searchParams.get('workspace') ?? '')
+  if (!workspacePath) fail('缺少 workspace 参数')
+  return { kind: 'project', workspacePath, workspaceTitle: url.searchParams.get('title') || '' }
+}
+
+/** 把已读取的项目指令文件转成 L0 规则块；不改写项目里的原文件。 */
+function applyProjectImport(doc, imported) {
+  const next = structuredClone(doc)
+  if (!Array.isArray(next.rules)) next.rules = []
+  if (!Array.isArray(next.categories)) next.categories = []
+  const known = new Set(Array.isArray(next.sources) ? next.sources : [])
+  const now = new Date().toISOString()
+  let number = Number.isInteger(next.nextNumber)
+    ? next.nextNumber
+    : Math.max(0, ...next.rules.map(rule => Number(rule.number) || 0)) + 1
+  for (const file of imported) {
+    if (known.has(file.relative)) continue
+    const blocks = splitLegacyRules(file.content)
+    for (const block of blocks) {
+      next.rules.push({
+        id: `rule-${randomUUID()}`,
+        number,
+        title: `${file.relative} · ${block.title}`,
+        content: block.content,
+        level: 'L0',
+        categoryId: null,
+        sourceFile: file.relative,
+        createdAt: now,
+        updatedAt: now,
+      })
+      number += 1
+    }
+    known.add(file.relative)
+  }
+  next.sources = [...known]
+  next.nextNumber = number
+  next.revision = (Number.isFinite(next.revision) ? next.revision : 0) + 1
+  next.updatedAt = now
+  return next
+}
+
 async function handleRequest(ctx, req, res) {
+  try {
+    const scope = scopeFromUrl(req.url)
+    return await scopeStorage.run(scope, () => handleRequestScoped(ctx, req, res))
+  } catch (error) {
+    const status = Number.isInteger(error?.status) ? error.status : 500
+    if (!res.headersSent) sendJson(res, status, { error: error?.message ?? '服务器内部错误' })
+  }
+}
+
+async function handleRequestScoped(ctx, req, res) {
   try {
     if (!sameOrigin(req)) return sendJson(res, 403, { error: '跨源请求被拒绝' })
     if (req.method === 'GET') {
@@ -791,11 +1308,27 @@ async function handleRequest(ctx, req, res) {
         await recordHistory(before, { action: 'initialization.timeout' }, summarizeAction({ action: 'initialization.timeout' }, before))
         await saveStore(doc)
       }
+      let analysis = await readAnalysisState()
+      if (isAnalysisExpired(analysis)) {
+        analysis = expireAnalysis(analysis)
+        await writeAnalysisState(analysis)
+      }
       const paths = rulePaths()
+      const scopedWorkspaces = currentScope().kind === 'project'
+        ? undefined
+        : await listWorkspaces(ctx)
+      const candidates = currentScope().kind === 'project'
+        ? await scanInstructionCandidates(currentScope().workspacePath)
+        : undefined
       return sendJson(res, 200, {
         document: doc,
         paths: { data: paths.data, agents: paths.agents },
         history: await readHistory(),
+        scope: currentScope(),
+        analysis: analysisPublic(analysis),
+        quickCheck: quickCheck(doc),
+        ...(scopedWorkspaces ? { workspaces: scopedWorkspaces } : {}),
+        ...(candidates ? { candidates } : {}),
       })
     }
     if (req.method === 'POST') {
@@ -804,7 +1337,15 @@ async function handleRequest(ctx, req, res) {
       const action = await readJsonBody(req)
       const current = await readStore()
       let next
-      if (action?.action === 'history.restore') {
+      if (action?.action === 'analysis.start') {
+        assertExpectedRevision(current, action.expectedRevision)
+        await startAnalysis(ctx, current)
+        next = current
+      } else if (action?.action === 'analysis.draft') {
+        assertExpectedRevision(current, action.expectedRevision)
+        await requestAnalysisDraft(ctx, current)
+        next = current
+      } else if (action?.action === 'history.restore') {
         assertExpectedRevision(current, action.expectedRevision)
         if (typeof action.id !== 'string' || action.id.trim() === '') fail('缺少历史记录 id')
         const history = await readHistoryFile()
@@ -836,17 +1377,37 @@ async function handleRequest(ctx, req, res) {
         next = cancelInitialization(current)
         await recordHistory(current, action, summarizeAction(action, current))
         await saveStore(next)
+      } else if (action?.action === 'project.import') {
+        if (currentScope().kind !== 'project') fail('项目级候选文件只能在项目级作用域导入', 400)
+        assertExpectedRevision(current, action.expectedRevision)
+        const candidates = await scanInstructionCandidates(currentScope().workspacePath)
+        const picked = Array.isArray(action.files) && action.files.length > 0
+          ? new Set(action.files.map(item => String(item).replaceAll('\\', '/')))
+          : null
+        const selected = picked ? candidates.filter(item => picked.has(item.relative)) : candidates
+        if (selected.length === 0) fail('当前工作区没有可导入的项目级指令文件', 404)
+        const imported = []
+        for (const item of selected) {
+          try { imported.push({ relative: item.relative, content: await readFile(item.absolute, 'utf8') }) } catch { /* 跳过已不可读文件 */ }
+        }
+        if (imported.length === 0) fail('没有读取到可导入的项目级指令文件', 404)
+        next = applyProjectImport(current, imported)
+        await recordHistory(current, action, `导入项目级规则：${imported.map(item => item.relative).join('、')}`)
+        await saveStore(next)
       } else {
         assertExpectedRevision(current, action?.expectedRevision)
         next = applyAction(current, action)
         await recordHistory(current, action, summarizeAction(action, current))
         await saveStore(next)
       }
+      const analysis = await readAnalysisState()
       const paths = rulePaths()
       return sendJson(res, 200, {
         document: next,
         paths: { data: paths.data, agents: paths.agents },
         history: await readHistory(),
+        analysis: analysisPublic(analysis),
+        quickCheck: quickCheck(next),
       })
     }
     res.setHeader('allow', 'GET, POST')
@@ -856,6 +1417,7 @@ async function handleRequest(ctx, req, res) {
     if (status === 500) ctx?.logger?.warn?.(`rule-context: ${error?.message ?? error}`)
     const payload = { error: error?.message ?? '服务器内部错误' }
     if (Number.isInteger(error?.revision)) payload.revision = error.revision
+    if (typeof error?.code === 'string' && error.code.startsWith('RULE_CONTEXT_')) payload.code = error.code
     if (!res.headersSent) sendJson(res, status, payload)
     else if (!res.writableEnded) res.end()
   }
@@ -864,7 +1426,7 @@ async function handleRequest(ctx, req, res) {
 export function createLoadTool() {
   return {
     name: 'rule_context_load',
-    description: '按任务分类按需加载用户级 L1 规则。先阅读 AGENTS.md 底座的「任务分类路由（L1）」，将命中的分类 id 传入 categories；可一次传多个相关分类。L0 底座已自动加载，不要用它读取 L0。',
+    description: '按任务分类按需加载 L1 规则（默认用户全局级；传 scope: "project" 时按当前会话工作目录加载所属工作区的项目级规则）。先阅读已注入底座的「任务分类路由（L1）」，将命中的分类 id 传入 categories；可一次传多个相关分类。L0 底座已自动加载，不要用它读取 L0。',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -879,6 +1441,11 @@ export function createLoadTool() {
           type: 'boolean',
           description: '设为 true 时忽略本会话已加载记录，重新返回规则正文（上下文被压缩后使用）。',
         },
+        scope: {
+          type: 'string',
+          enum: ['project'],
+          description: '省略时加载用户全局级规则；设为 "project" 时按当前会话工作目录加载该工作区的项目级规则。',
+        },
       },
       required: ['categories'],
     },
@@ -889,45 +1456,60 @@ export function createLoadTool() {
       },
     },
     async execute(args, exec) {
-      const doc = await readStore()
-      const requested = Array.isArray(args?.categories)
-        ? [...new Set(args.categories.filter(id => typeof id === 'string' && id.trim() !== '').map(id => id.trim()))]
-        : []
-      const validIds = new Set((doc.categories ?? []).map(cat => cat.id))
-      const valid = requested.filter(id => validIds.has(id))
-      const invalid = requested.filter(id => !validIds.has(id))
-      const force = args?.force === true
       const agentId = exec?.agent?.id ?? null
-      const revision = Number.isFinite(doc.revision) ? doc.revision : 0
-      const previous = agentId ? loadedBySession.get(agentId) : null
-      const sameRevision = Boolean(previous && previous.revision === revision)
-      const fresh = !force && sameRevision ? valid.filter(id => !previous.ids.has(id)) : valid
-      const already = !force && sameRevision ? valid.filter(id => previous.ids.has(id)) : []
-      let text
-      if (valid.length > 0 && fresh.length === 0 && already.length === valid.length) {
-        const missingNotice = invalid.length > 0 ? `没有找到任务分类：${invalid.join('、')}。` : ''
-        text = `${missingNotice}本会话已在规则库 revision ${revision} 加载过这些分类（${already.join('、')}）。为节省上下文不重复返回规则正文；如上下文已压缩、需要重新注入，请将 force 设为 true 再次调用。`
-      } else {
-        text = loadRulesText(doc, [...fresh, ...invalid])
+      let scope = GLOBAL_SCOPE
+      if (args?.scope === 'project') {
+        const cwd = exec?.agent?.session?.header?.cwd
+        if (!cwd) return '无法确定当前会话的工作目录（exec.agent.session.header.cwd 缺失），因此未加载项目级规则。'
+        const workspace = workspaceForCwd(cwd, await listWorkspaces(hostContext))
+        if (!workspace) return `当前会话工作目录 ${cwd} 不属于任何已登记的工作区，因此未加载项目级规则。`
+        scope = { kind: 'project', workspacePath: workspace.path, workspaceTitle: workspace.title }
       }
-      if (agentId && valid.length > 0) {
-        if (sameRevision) for (const id of fresh) previous.ids.add(id)
-        else loadedBySession.set(agentId, { revision, ids: new Set(fresh) })
-      }
-      loadLogWrite = loadLogWrite
-        .then(() => appendFile(rulePaths().loadLog, JSON.stringify({
-          at: new Date().toISOString(),
-          agentId,
-          revision,
-          requested,
-          invalid,
-          loaded: fresh,
-          already,
-          forced: force,
-        }) + '\n', 'utf8'))
-        .catch(error => hostContext?.logger?.warn?.(`rule-context: 写加载日志失败：${error?.message ?? error}`))
-      await loadLogWrite
-      return text
+      const scopeKey = scope.kind === 'project' ? `project:${workspaceKey(scope.workspacePath)}` : 'global'
+      const cacheKey = agentId ? `${scopeKey}|${agentId}` : null
+      return await scopeStorage.run(scope, async () => {
+        const doc = await readStore()
+        const requested = Array.isArray(args?.categories)
+          ? [...new Set(args.categories.filter(id => typeof id === 'string' && id.trim() !== '').map(id => id.trim()))]
+          : []
+        const validIds = new Set((doc.categories ?? []).map(cat => cat.id))
+        const valid = requested.filter(id => validIds.has(id))
+        const invalid = requested.filter(id => !validIds.has(id))
+        const force = args?.force === true
+        const revision = Number.isFinite(doc.revision) ? doc.revision : 0
+        const previous = cacheKey ? loadedBySession.get(cacheKey) : null
+        const sameRevision = Boolean(previous && previous.revision === revision)
+        const fresh = !force && sameRevision ? valid.filter(id => !previous.ids.has(id)) : valid
+        const already = !force && sameRevision ? valid.filter(id => previous.ids.has(id)) : []
+        let text
+        if (valid.length > 0 && fresh.length === 0 && already.length === valid.length) {
+          const missingNotice = invalid.length > 0 ? `没有找到任务分类：${invalid.join('、')}。` : ''
+          const where = scope.kind === 'project' ? `项目级（${scope.workspaceTitle || scope.workspacePath}）` : '全局'
+          text = `${missingNotice}本会话已在${where}规则库 revision ${revision} 加载过这些分类（${already.join('、')}）。为节省上下文不重复返回规则正文；如上下文已压缩、需要重新注入，请将 force 设为 true 再次调用。`
+        } else {
+          text = loadRulesText(doc, [...fresh, ...invalid])
+        }
+        if (cacheKey && valid.length > 0) {
+          if (sameRevision) for (const id of fresh) previous.ids.add(id)
+          else loadedBySession.set(cacheKey, { revision, ids: new Set(fresh) })
+        }
+        loadLogWrite = loadLogWrite
+          .then(() => appendFile(rulePaths().loadLog, JSON.stringify({
+            at: new Date().toISOString(),
+            agentId,
+            scope: scope.kind,
+            ...(scope.kind === 'project' ? { workspacePath: scope.workspacePath } : {}),
+            revision,
+            requested,
+            invalid,
+            loaded: fresh,
+            already,
+            forced: force,
+          }) + '\n', 'utf8'))
+          .catch(error => hostContext?.logger?.warn?.(`rule-context: 写加载日志失败：${error?.message ?? error}`))
+        await loadLogWrite
+        return text
+      })
     },
   }
 }
@@ -942,6 +1524,29 @@ export function apply(ctx) {
   }), `rule-context: ${API_PATH}`)
   ctx.tools.register(createLoadTool())
   ctx.tools.register(createInitSubmitTool())
+  ctx.tools.register(createAnalysisSubmitTool())
+  ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject' || signal?.aborted) return decision
+    if (step !== 1 || turn <= 0) return decision
+    const session = agent?.session
+    const cwd = session?.header?.cwd
+    if (!cwd || projectInjected.get(session) === turn) return decision
+    try {
+      const scope = await resolveProjectScope(cwd, ctx)
+      if (!scope) return decision
+      const doc = await scopeStorage.run(scope, () => readStore())
+      if (!doc.rules?.length && !doc.categories?.length) return decision
+      projectInjected.set(session, turn)
+      return {
+        ...decision,
+        messages: [...decision.messages, projectUserMessage(projectReminderText(doc, scope))],
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`rule-context: 注入项目级规则失败：${error?.message ?? error}`)
+      return decision
+    }
+  }, { prepend: true })
   void syncAgentsAfterStart(ctx)
 }
 
@@ -978,4 +1583,23 @@ export const __testing = {
   handleRequest,
   syncAgents,
   resetLoadTracking() { loadedBySession.clear() },
+  withScope(scope, fn) { return scopeStorage.run(scope, fn) },
+  currentScope,
+  workspaceKey,
+  projectPaths,
+  workspaceForCwd,
+  scanInstructionCandidates,
+  applyProjectImport,
+  initializeProjectStore,
+  quickCheck,
+  normalizeAnalysisReport,
+  createAnalysisSubmitTool,
+  startAnalysis,
+  requestAnalysisDraft,
+  readAnalysisState,
+  writeAnalysisState,
+  isAnalysisExpired,
+  expireAnalysis,
+  ANALYSIS_TIMEOUT_MS,
+  L0_BUDGET,
 }
