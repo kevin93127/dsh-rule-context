@@ -10,7 +10,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
 
 export const name = 'rule-context'
-export const inject = ['tools', 'webServer', 'sessionController', 'connection']
+export const inject = ['tools', 'webServer', 'sessionController', 'connection', 'connection.authentication']
 
 const API_PATH = '/api/rule-context'
 const MAX_BODY = 4 * 1024 * 1024
@@ -1439,9 +1439,9 @@ function applyProjectImport(doc, imported) {
 
 async function handleRequest(ctx, req, res) {
   try {
-    const rejection = ctx.connection.requestRejection(req)
-    if (rejection !== undefined) {
-      res.statusCode = rejection
+    const admission = ctx.connection.admit(req)
+    if (admission?.rejection !== undefined) {
+      res.statusCode = admission.rejection
       res.end()
       return
     }

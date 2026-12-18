@@ -36,7 +36,7 @@ dsh plugin --profile <profile> add dsh-rule-context
 
 ## 首次初始化
 
-插件需要 DSH 宿主提供 `tools`、`webServer`、`sessionController`、`connection` 服务。
+插件需要 DSH 宿主提供 `tools`、`webServer`、`sessionController`、`connection` 服务（调用 `connection.admit` 时还需注入 `connection.authentication`）。
 
 1. `$DSH_HOME/rules/rules.json` 不存在，且没有旧 `$DSH_HOME/AGENTS.md` 时，会创建空规则库并生成空底座。
 2. 若存在旧 `AGENTS.md`：
@@ -71,7 +71,7 @@ dsh plugin --profile <profile> add dsh-rule-context
 
 ## 路由准入
 
-`/api/rule-context` 路由在进入业务处理前，先调用 `ctx.connection.requestRejection(req)`，使用 DSH 宿主的 Host/Origin 围栏与浏览器认证；未通过的请求返回 401/403，不会读写规则数据。
+`/api/rule-context` 路由在进入业务处理前，先调用 `ctx.connection.admit(req)`，使用 DSH 宿主的 Host/Origin 围栏与浏览器认证；返回 `rejection` 的请求按其状态码（401/403/503）拒绝，不会读写规则数据。
 
 ## 给主代理的使用方式
 
