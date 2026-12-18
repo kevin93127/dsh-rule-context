@@ -69,6 +69,7 @@ window.__ModuleLoader__.load({
 .rcx-diff-del { color:var(--dsw-alias-state-error-primary); }
 .rcx-diff-add { color:var(--dsw-alias-state-success-primary); }
 .rcx-budget-over { color:var(--dsw-alias-state-warn-label); }
+.rcx-ref-warning { margin:0; font-size:13px; line-height:20px; font-weight:600; color:var(--dsw-alias-state-warn-label); }
 .rcx-actions { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
 .rcx-scope-row { display:flex; flex-wrap:wrap; align-items:flex-end; gap:10px; }
 .rcx-scope-select { flex:1; min-width:220px; max-width:420px; }
@@ -199,6 +200,25 @@ window.__ModuleLoader__.load({
           + (change.level === "L1" && change.categoryId ? "（" + (categories.find(item => item.id === change.categoryId)?.name || change.categoryId) + "）" : "")
         default: return String(change?.action || "未知改动")
       }
+    }
+
+    function findRuleReferences(target, rules) {
+      if (!target || !Array.isArray(rules)) return []
+      const title = String(target.title ?? "").trim()
+      const escapedId = String(target.id ?? "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      const idPattern = escapedId ? new RegExp("(?:^|[^A-Za-z0-9_-])" + escapedId + "(?:$|[^A-Za-z0-9_-])") : null
+      const numberPattern = Number.isInteger(target.number) ? new RegExp("第\\s*" + target.number + "\\s*节") : null
+      const found = []
+      for (const rule of orderRules(rules)) {
+        if (rule.id === target.id) continue
+        const text = String(rule.title ?? "") + "\n" + String(rule.content ?? "")
+        const reasons = []
+        if (idPattern && idPattern.test(text)) reasons.push("规则 ID")
+        if (title && text.includes(title)) reasons.push("标题")
+        if (numberPattern && numberPattern.test(text)) reasons.push("第 " + target.number + " 节")
+        if (reasons.length > 0) found.push({ rule, reasons })
+      }
+      return found
     }
 
     function RuleEditorDialog({ dialog, categories, l0Chars, busy, error, onClose, onSubmit }) {
@@ -414,6 +434,18 @@ window.__ModuleLoader__.load({
       },
         h("div", { className: "rcx-form" },
           h("p", { className: "rcx-message" }, dialog.message),
+          Array.isArray(dialog.references) && dialog.references.length > 0
+            ? h("div", { className: "rcx-finding", role: "note" },
+                h("p", { className: "rcx-ref-warning" }, "删除前提示：有 " + dialog.references.length + " 条规则可能引用了它"),
+                h("p", { className: "rcx-message" }, "删除后这些引用将悬空（所指的规则已不存在）。建议删除后使用「一键解析」检查并优化相关规则。"),
+                h("ul", { className: "rcx-issue-list" },
+                  dialog.references.map(item => h("li", { key: "ref-" + item.rule.id, className: "rcx-issue" },
+                    (item.rule.number != null ? item.rule.number + ". " : "") + item.rule.title + "（命中：" + item.reasons.join("、") + "）",
+                  )),
+                ),
+                h("p", { className: "rcx-help" }, "以上按规则 ID、完整标题或「第 N 节」文本匹配得出，可能有误报，仅供参考。"),
+              )
+            : null,
           error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
         ),
       )
@@ -744,6 +776,7 @@ window.__ModuleLoader__.load({
             kind: "confirm",
             title: "删除规则",
             message: "确定删除规则「" + rule.number + ". " + rule.title + "」吗？" + (isL0 ? "删除后它将不再出现在每次会话加载的 L0 底座中。" : "删除后它将从所属的 L1 任务分类中移除。") + "此操作不可恢复。",
+            references: findRuleReferences(rule, rules),
             confirmLabel: "确认删除",
             action: { action: "rule.delete", id: rule.id },
           }),
@@ -1063,6 +1096,7 @@ window.__ModuleLoader__.load({
     const inject = ["slots", "uiWorkspace"]
     exports.apply = apply
     exports.inject = inject
+    exports.__testing = { findRuleReferences }
     return module.exports
   },
 })
