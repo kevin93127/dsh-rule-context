@@ -161,7 +161,10 @@ test('启动时发现 AGENTS.md 被外部修改：先备份外部文本再重建
 }))
 
 test('HTTP API：revision 冲突 409，成功响应带历史，恢复可撤销', () => withHome(async () => {
-  const ctx = { logger: { info() {}, warn() {} } }
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    connection: { requestRejection() { return undefined } },
+  }
   const first = await request(ctx, 'GET')
   assert.equal(first.statusCode, 200)
   assert.equal(first.json.document.revision, 0)
@@ -188,4 +191,31 @@ test('HTTP API：revision 冲突 409，成功响应带历史，恢复可撤销',
   assert.equal(restore.json.document.revision, 3)
   assert.equal(restore.json.document.rules.length, 0)
   assert.equal(restore.json.history.length, 3)
+}))
+
+test('HTTP 路由先调用 connection.requestRejection，被拒时不进入业务处理', () => withHome(async () => {
+  assert.ok(plugin.inject.includes('connection'))
+  let seen = null
+  const req = makeReq('GET')
+  const res = makeRes()
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    connection: {
+      requestRejection(request) {
+        seen = request
+        return 401
+      },
+    },
+  }
+  await T.handleRequest(ctx, req, res)
+  assert.equal(seen, req)
+  assert.equal(res.statusCode, 401)
+  assert.equal(res.body, '')
+
+  const forbidden = await request({
+    logger: { info() {}, warn() {} },
+    connection: { requestRejection() { return 403 } },
+  }, 'GET')
+  assert.equal(forbidden.statusCode, 403)
+  assert.equal(forbidden.body, '')
 }))

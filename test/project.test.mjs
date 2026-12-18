@@ -63,6 +63,7 @@ function projectUrl(workspace, title = '示例项目') {
 function makeCtx(workspaces, extra = {}) {
   return {
     logger: { info() {}, warn() {} },
+    connection: { requestRejection() { return undefined } },
     effect(fn) { return fn() },
     on() { return () => {} },
     webServer: { register() { return () => {} } },

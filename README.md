@@ -36,7 +36,7 @@ dsh plugin --profile <profile> add dsh-rule-context
 
 ## 首次初始化
 
-插件需要 DSH 宿主提供 `tools`、`webServer`、`sessionController` 服务。
+插件需要 DSH 宿主提供 `tools`、`webServer`、`sessionController`、`connection` 服务。
 
 1. `$DSH_HOME/rules/rules.json` 不存在，且没有旧 `$DSH_HOME/AGENTS.md` 时，会创建空规则库并生成空底座。
 2. 若存在旧 `AGENTS.md`：
@@ -69,6 +69,10 @@ dsh plugin --profile <profile> add dsh-rule-context
 | `$DSH_HOME/rules/load-log.jsonl` | `rule_context_load` 的会话加载审计日志（JSONL） |
 | `$DSH_HOME/rules/backup/` | 旧规则、外部改动 AGENTS.md 的备份 |
 
+## 路由准入
+
+`/api/rule-context` 路由在进入业务处理前，先调用 `ctx.connection.requestRejection(req)`，使用 DSH 宿主的 Host/Origin 围栏与浏览器认证；未通过的请求返回 401/403，不会读写规则数据。
+
 ## 给主代理的使用方式
 
 1. 先读 `AGENTS.md` 中的「任务分类路由」。
@@ -99,7 +103,7 @@ dsh plugin --profile <profile> add dsh-rule-context
 npm test
 ```
 
-测试包含初始化、revision 冲突、历史恢复、超时状态、加载去重、外部修改备份、HTTP API、项目级存储/候选/导入/注入、一键解析报告与门禁、结构化优化稿预览确认/应用/过期校验、受控写工具，以及路由评测集校验。
+测试包含初始化、revision 冲突、历史恢复、超时状态、加载去重、外部修改备份、HTTP API 与路由准入、项目级存储/候选/导入/注入、一键解析报告与门禁、结构化优化稿预览确认/应用/过期校验、受控写工具，以及路由评测集校验。
 
 路由评测的使用与判定口径见 [`docs/routing-eval.md`](./docs/routing-eval.md)。
 

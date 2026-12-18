@@ -49,6 +49,7 @@ function makeCtx() {
   const calls = { create: null, renames: [], prompts: [] }
   const ctx = {
     logger: { info() {}, warn() {} },
+    connection: { requestRejection() { return undefined } },
     effect(fn) { return fn() },
     on() { return () => {} },
     webServer: { register() { return () => {} } },
