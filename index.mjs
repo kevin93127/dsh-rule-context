@@ -907,6 +907,150 @@ export function quickCheck(doc) {
   }
 }
 
+const RULE_EXPORT_FORMAT = 'dsh-rule-context-export'
+const RULE_EXPORT_VERSION = 1
+const IMPORT_RULE_LIMIT = 1000
+const IMPORT_CATEGORY_LIMIT = 100
+
+/** 纯函数：把当前范围的规则库整理成可导出的 JSON 对象。 */
+export function buildRuleExport(doc, scope = 'global') {
+  const rules = Array.isArray(doc?.rules) ? doc.rules : []
+  return {
+    format: RULE_EXPORT_FORMAT,
+    version: RULE_EXPORT_VERSION,
+    exportedAt: new Date().toISOString(),
+    scope: scope === 'project' ? 'project' : 'global',
+    sourceRevision: Number.isFinite(doc?.revision) ? doc.revision : 0,
+    categories: structuredClone(Array.isArray(doc?.categories) ? doc.categories : []),
+    rules: structuredClone(rules),
+    nextNumber: Number.isInteger(doc?.nextNumber)
+      ? doc.nextNumber
+      : Math.max(0, ...rules.map(rule => Number(rule.number) || 0)) + 1,
+  }
+}
+
+/** 纯函数：校验导出文件，返回可写入的规则库数据。 */
+export function normalizeRuleImport(payload) {
+  if (!isRecord(payload)) fail('导入文件必须是 JSON 对象')
+  if (payload.format !== undefined && payload.format !== RULE_EXPORT_FORMAT) fail('不是 dsh-rule-context 的规则导出文件')
+  if (payload.format === RULE_EXPORT_FORMAT && payload.version !== RULE_EXPORT_VERSION) {
+    fail(`不支持的导出文件版本：${String(payload.version)}`)
+  }
+  if (payload.format === undefined && payload.version !== undefined && payload.version !== RULE_EXPORT_VERSION) {
+    fail(`不支持的规则库版本：${String(payload.version)}`)
+  }
+  if (!Array.isArray(payload.categories) || !Array.isArray(payload.rules)) fail('导入文件缺少 categories 或 rules 数组')
+  if (payload.categories.length > IMPORT_CATEGORY_LIMIT) fail(`导入文件的分类数量超过上限（${IMPORT_CATEGORY_LIMIT}）`)
+  if (payload.rules.length > IMPORT_RULE_LIMIT) fail(`导入文件的规则数量超过上限（${IMPORT_RULE_LIMIT}）`)
+
+  const categoryIds = new Set()
+  const categoryNames = new Set()
+  const categories = payload.categories.map((item, index) => {
+    if (!isRecord(item)) fail(`导入文件的 categories[${index}] 必须是对象`)
+    const id = cleanRequired(item.id, `categories[${index}].id`)
+    const name = cleanRequired(item.name, `categories[${index}].name`)
+    if (categoryIds.has(id)) fail(`导入文件的分类 id 重复：${id}`)
+    if (categoryNames.has(name)) fail(`导入文件的分类名称重复：${name}`)
+    categoryIds.add(id)
+    categoryNames.add(name)
+    return {
+      id,
+      name,
+      description: cleanOptional(item.description, `categories[${index}].description`),
+      examples: cleanOptional(item.examples, `categories[${index}].examples`),
+    }
+  })
+
+  const ruleIds = new Set()
+  const ruleNumbers = new Set()
+  const rules = payload.rules.map((item, index) => {
+    if (!isRecord(item)) fail(`导入文件的 rules[${index}] 必须是对象`)
+    const id = cleanRequired(item.id, `rules[${index}].id`)
+    if (ruleIds.has(id)) fail(`导入文件的规则 id 重复：${id}`)
+    if (item.level !== 'L0' && item.level !== 'L1') fail(`rules[${index}].level 只能是 L0 或 L1`)
+    if (!Number.isInteger(item.number) || item.number < 0) fail(`rules[${index}].number 必须是非负整数`)
+    if (ruleNumbers.has(item.number)) fail(`导入文件的规则编号重复：${item.number}`)
+    let categoryId = null
+    if (item.level === 'L1') {
+      if (typeof item.categoryId !== 'string' || !categoryIds.has(item.categoryId)) {
+        fail(`rules[${index}] 的 L1 分类不存在：${String(item.categoryId)}`)
+      }
+      categoryId = item.categoryId
+    }
+    ruleIds.add(id)
+    ruleNumbers.add(item.number)
+    const rule = {
+      id,
+      number: item.number,
+      title: cleanRequired(item.title, `rules[${index}].title`),
+      content: cleanRequired(item.content, `rules[${index}].content`),
+      level: item.level,
+      categoryId,
+    }
+    if (typeof item.createdAt === 'string') rule.createdAt = item.createdAt
+    if (typeof item.updatedAt === 'string') rule.updatedAt = item.updatedAt
+    if (typeof item.sourceFile === 'string') rule.sourceFile = item.sourceFile
+    return rule
+  })
+
+  const maxNumber = Math.max(-1, ...rules.map(rule => rule.number))
+  const nextNumber = Math.max(Number.isInteger(payload.nextNumber) ? payload.nextNumber : 0, maxNumber + 1)
+  return { categories, rules, nextNumber }
+}
+
+/** 纯函数：按整库替换或合并追加应用导入数据，并推进一次 revision。 */
+export function applyRuleImport(doc, payload, mode = 'replace') {
+  if (mode !== 'replace' && mode !== 'merge') fail('未知的导入方式')
+  const incoming = normalizeRuleImport(payload)
+  const next = structuredClone(doc)
+  if (!Array.isArray(next.rules)) next.rules = []
+  if (!Array.isArray(next.categories)) next.categories = []
+  next.revision = (Number.isFinite(next.revision) ? next.revision : 0) + 1
+  next.updatedAt = new Date().toISOString()
+
+  if (mode === 'replace') {
+    next.categories = incoming.categories
+    next.rules = incoming.rules
+    next.nextNumber = incoming.nextNumber
+    return next
+  }
+
+  const categoryById = new Map(next.categories.map(category => [category.id, category]))
+  const categoryByName = new Map(next.categories.map(category => [category.name, category]))
+  const categoryIdMap = new Map()
+  for (const category of incoming.categories) {
+    const existing = categoryById.get(category.id) || categoryByName.get(category.name)
+    if (existing) {
+      categoryIdMap.set(category.id, existing.id)
+      continue
+    }
+    next.categories.push(category)
+    categoryById.set(category.id, category)
+    categoryByName.set(category.name, category)
+    categoryIdMap.set(category.id, category.id)
+  }
+
+  const existingRuleIds = new Set(next.rules.map(rule => rule.id))
+  const usedNumbers = new Set(next.rules.map(rule => rule.number).filter(Number.isInteger))
+  let nextNumber = Math.max(
+    Number.isInteger(next.nextNumber) ? next.nextNumber : 0,
+    ...Array.from(usedNumbers, number => number + 1),
+    1,
+  )
+  for (const incomingRule of incoming.rules) {
+    if (existingRuleIds.has(incomingRule.id)) continue
+    const rule = structuredClone(incomingRule)
+    if (rule.level === 'L1') rule.categoryId = categoryIdMap.get(rule.categoryId)
+    if (usedNumbers.has(rule.number)) rule.number = nextNumber
+    usedNumbers.add(rule.number)
+    nextNumber = Math.max(nextNumber, rule.number + 1)
+    existingRuleIds.add(rule.id)
+    next.rules.push(rule)
+  }
+  next.nextNumber = nextNumber
+  return next
+}
+
 function buildAnalysisPrompt(state) {
   const scope = currentScope()
   const lines = [
@@ -1542,6 +1686,12 @@ async function handleRequestScoped(ctx, req, res) {
         if (current.initialization?.status !== 'pending') fail('当前没有进行中的自动分类初始化', 409)
         next = cancelInitialization(current)
         await recordHistory(current, action, summarizeAction(action, current))
+        await saveStore(next)
+      } else if (action?.action === 'rule.import') {
+        assertExpectedRevision(current, action.expectedRevision)
+        if (current.initialization?.status === 'pending') fail('规则初始化尚未完成，暂时不能导入规则', 409)
+        next = applyRuleImport(current, action.data, action.mode)
+        await recordHistory(current, action, `导入规则文件（${action.mode === 'merge' ? '合并追加' : '整库替换'}）`)
         await saveStore(next)
       } else if (action?.action === 'project.import') {
         if (currentScope().kind !== 'project') fail('项目级候选文件只能在项目级作用域导入', 400)

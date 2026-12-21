@@ -7,7 +7,7 @@ async function loadClient() {
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
   let definition
   vm.runInNewContext(source, { window: { __ModuleLoader__: { load(value) { definition = value } } } }, { filename: 'client.js' })
-  const React = { createElement() {}, useCallback: fn => fn, useEffect() {}, useState() {} }
+  const React = { createElement() {}, useCallback: fn => fn, useEffect() {}, useRef: () => ({ current: null }), useState() {} }
   const primitives = new Proxy({}, { get: () => () => null })
   return definition.factory(name => name === 'react' ? React : name === '@deepseek-ai/dsh-client-ui-primitives' ? primitives : {})
 }
@@ -26,4 +26,25 @@ test('findRuleReferences 检出规则 ID、标题与第 N 节引用', async () =
   const refs = __testing.findRuleReferences(target, rules)
   assert.deepEqual(Array.from(refs, item => item.rule.id), ['rule-12', 'rule-26', 'rule-41'])
   assert.deepEqual(Array.from(refs, item => Array.from(item.reasons)), [['规则 ID'], ['标题'], ['第 31 节']])
+})
+
+test('buildRuleExportData → parseRuleExportFile 往返一致并拒绝错误格式', async () => {
+  const { __testing } = await loadClient()
+  const doc = {
+    revision: 5,
+    categories: [{ id: 'c1', name: '分类', description: '说明', examples: '示例' }],
+    rules: [{ id: 'r1', number: 1, title: '规则', content: '正文', level: 'L0', categoryId: null }],
+    nextNumber: 2,
+  }
+  const exported = __testing.buildRuleExportData(doc, 'global')
+  const parsed = __testing.parseRuleExportFile(JSON.stringify(exported))
+  assert.equal(parsed.format, 'dsh-rule-context-export')
+  assert.equal(parsed.version, 1)
+  assert.equal(parsed.scope, 'global')
+  assert.equal(parsed.sourceRevision, 5)
+  assert.equal(parsed.rules.length, 1)
+  assert.equal(parsed.categories.length, 1)
+  assert.throws(() => __testing.parseRuleExportFile('{'), /有效的 JSON/)
+  assert.throws(() => __testing.parseRuleExportFile(JSON.stringify({ ...exported, format: 'other' })), /不是 dsh-rule-context/)
+  assert.throws(() => __testing.parseRuleExportFile(JSON.stringify({ ...exported, version: 2 })), /不支持的导出文件版本/)
 })

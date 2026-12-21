@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
     var exports = module.exports
     const React = require("react")
     const h = React.createElement
-    const { useCallback, useEffect, useState } = React
+    const { useCallback, useEffect, useRef, useState } = React
     const { Button, Input, Modal } = require("@deepseek-ai/dsh-client-ui-primitives")
 
     let clientContext = null
@@ -219,6 +219,50 @@ window.__ModuleLoader__.load({
         if (reasons.length > 0) found.push({ rule, reasons })
       }
       return found
+    }
+
+    const RULE_EXPORT_FORMAT = "dsh-rule-context-export"
+    const RULE_EXPORT_VERSION = 1
+
+    function buildRuleExportData(doc, scopeKind) {
+      const rules = Array.isArray(doc?.rules) ? doc.rules : []
+      return {
+        format: RULE_EXPORT_FORMAT,
+        version: RULE_EXPORT_VERSION,
+        exportedAt: new Date().toISOString(),
+        scope: scopeKind === "project" ? "project" : "global",
+        sourceRevision: Number.isFinite(doc?.revision) ? doc.revision : 0,
+        categories: Array.isArray(doc?.categories) ? doc.categories : [],
+        rules,
+        nextNumber: Number.isInteger(doc?.nextNumber)
+          ? doc.nextNumber
+          : Math.max(0, ...rules.map(rule => Number(rule.number) || 0)) + 1,
+      }
+    }
+
+    function parseRuleExportFile(text) {
+      let data
+      try {
+        data = JSON.parse(text)
+      } catch {
+        throw new Error("文件不是有效的 JSON")
+      }
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("文件内容必须是 JSON 对象")
+      if (data.format !== undefined && data.format !== RULE_EXPORT_FORMAT) throw new Error("不是 dsh-rule-context 的规则导出文件")
+      if (data.format === RULE_EXPORT_FORMAT && data.version !== RULE_EXPORT_VERSION) throw new Error("不支持的导出文件版本：" + String(data.version))
+      if (data.format === undefined && data.version !== undefined && data.version !== RULE_EXPORT_VERSION) throw new Error("不支持的规则库版本：" + String(data.version))
+      if (!Array.isArray(data.categories) || !Array.isArray(data.rules)) throw new Error("导入文件缺少 categories 或 rules 数组")
+      if (data.categories.length > 100) throw new Error("导入文件的分类数量超过上限（100）")
+      if (data.rules.length > 1000) throw new Error("导入文件的规则数量超过上限（1000）")
+      for (const item of data.categories) {
+        if (!item || typeof item !== "object" || typeof item.id !== "string" || typeof item.name !== "string") throw new Error("导入文件的分类条目格式不正确")
+      }
+      for (const item of data.rules) {
+        if (!item || typeof item !== "object" || typeof item.id !== "string" || typeof item.title !== "string"
+          || typeof item.content !== "string" || !Number.isInteger(item.number)
+          || (item.level !== "L0" && item.level !== "L1")) throw new Error("导入文件的规则条目格式不正确")
+      }
+      return data
     }
 
     function RuleEditorDialog({ dialog, categories, l0Chars, busy, error, onClose, onSubmit }) {
@@ -451,6 +495,50 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function ImportRulesDialog({ dialog, busy, error, onClose, onSubmit }) {
+      const data = dialog.data
+      const l0Count = data.rules.filter(rule => rule.level === "L0").length
+      const l1Count = data.rules.length - l0Count
+      const hasExisting = dialog.existingRuleCount > 0 || dialog.existingCategoryCount > 0
+      function submitImport(mode) {
+        onSubmit(
+          { action: "rule.import", mode, data },
+          mode === "replace" ? "已用导出文件整库替换当前规则" : "已按合并追加方式导入规则",
+        )
+      }
+      const footer = [
+        h(Button, { key: "cancel", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "取消"),
+      ]
+      if (hasExisting) {
+        footer.push(h(Button, { key: "merge", variant: "outline", onClick: () => submitImport("merge"), disabled: busy }, busy ? "处理中…" : "合并追加"))
+      }
+      footer.push(h(Button, { key: "replace", variant: "primary", onClick: () => submitImport("replace"), disabled: busy }, busy ? "处理中…" : (hasExisting ? "覆盖并导入" : "确认导入")))
+      return h(Modal, {
+        open: true,
+        onClose: () => { if (!busy) onClose() },
+        title: "导入规则文件",
+        closeLabel: "关闭",
+        className: "rcx-modal",
+        contentClassName: "rcx-modal-content",
+        footer,
+      },
+        h("div", { className: "rcx-form" },
+          h("p", { className: "rcx-message" }, "文件：" + dialog.fileName + (data.exportedAt ? " · 导出时间 " + formatTime(data.exportedAt) : "")),
+          h("p", { className: "rcx-message" }, "包含 " + data.categories.length + " 个分类、" + data.rules.length + " 条规则（L0 " + l0Count + " 条，L1 " + l1Count + " 条）。"),
+          h("p", { className: "rcx-message" }, hasExisting
+            ? "当前范围「" + dialog.targetLabel + "」已有 " + dialog.existingRuleCount + " 条规则、" + dialog.existingCategoryCount + " 个分类。请选择导入方式："
+            : "当前范围「" + dialog.targetLabel + "」没有既有规则，将按导出文件完整替换。"),
+          hasExisting
+            ? h("div", { className: "rcx-finding", role: "note" },
+                h("p", { className: "rcx-message" }, "覆盖并导入：用导出文件完整替换当前范围（导入前状态记入历史版本，可恢复）。"),
+                h("p", { className: "rcx-message" }, "合并追加：保留当前规则，只追加目标范围没有的规则与分类；同 id 的导入规则会跳过，编号冲突的规则会重新分配编号。"),
+              )
+            : null,
+          error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
+        ),
+      )
+    }
+
     function AnalysisApplyDialog({ analysis, doc, busy, error, onClose, onSubmit }) {
       const draft = analysis?.draft
       const changes = draft && Array.isArray(draft.changes) ? draft.changes : []
@@ -568,6 +656,8 @@ window.__ModuleLoader__.load({
       const [analysis, setAnalysis] = useState(null)
       const [quickCheck, setQuickCheck] = useState(null)
       const [analysisExpanded, setAnalysisExpanded] = useState(false)
+      const [importError, setImportError] = useState("")
+      const importInputRef = useRef(null)
 
       const reload = useCallback(async () => {
         setLoading(true)
@@ -609,6 +699,7 @@ window.__ModuleLoader__.load({
         setBusy(true)
         setError("")
         setNotice("")
+        setImportError("")
         try {
           const payload = await apiRequest({ ...action, expectedRevision: doc ? doc.revision : undefined }, scope)
           setDoc(payload.document)
@@ -670,6 +761,7 @@ window.__ModuleLoader__.load({
         setQuery("")
         setError("")
         setNotice("")
+        setImportError("")
       }
 
       if (loading && !doc) {
@@ -730,6 +822,50 @@ window.__ModuleLoader__.load({
         if (pickedCandidates.size === 0) return
         void submitAction({ action: "project.import", files: [...pickedCandidates] })
         setPickedCandidates(new Set())
+      }
+
+      function exportRules() {
+        try {
+          const data = buildRuleExportData(doc, scope.kind)
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-")
+          const blob = new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" })
+          const url = URL.createObjectURL(blob)
+          const link = document.createElement("a")
+          link.href = url
+          link.download = "dsh-rule-context-" + (scope.kind === "project" ? "project" : "global") + "-" + stamp + ".json"
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          setTimeout(() => URL.revokeObjectURL(url), 1000)
+          setImportError("")
+          setNotice("已导出当前范围的规则")
+        } catch (err) {
+          setImportError("导出失败：" + (err && err.message ? err.message : String(err)))
+        }
+      }
+
+      async function handleImportFileChange(event) {
+        const file = event.target.files && event.target.files[0]
+        event.target.value = ""
+        if (!file) return
+        setImportError("")
+        try {
+          if (file.size > 4 * 1024 * 1024) throw new Error("文件超过 4 MB 上限")
+          const data = parseRuleExportFile(await file.text())
+          setError("")
+          setDialog({
+            kind: "rule-import",
+            data,
+            fileName: file.name,
+            targetLabel: scope.kind === "project"
+              ? "项目级 · " + (scope.workspaceTitle || scope.workspacePath)
+              : "用户全局规则",
+            existingRuleCount: rules.length,
+            existingCategoryCount: categories.length,
+          })
+        } catch (err) {
+          setImportError("导入文件无效：" + (err && err.message ? err.message : String(err)))
+        }
       }
 
       function openRuleEditor(mode, rule, level, categoryId) {
@@ -962,6 +1098,7 @@ window.__ModuleLoader__.load({
         else if (dialog.kind === "confirm") activeDialog = h(ConfirmDialog, { ...common, dialog, key: "confirm-" + (dialog.action && dialog.action.action) + "-" + (dialog.action && dialog.action.id) })
         else if (dialog.kind === "history") activeDialog = h(HistoryDialog, { ...common, history, currentRevision: Number.isFinite(doc.revision) ? doc.revision : 0, key: "history" })
         else if (dialog.kind === "analysis-apply") activeDialog = h(AnalysisApplyDialog, { ...common, analysis, doc, key: "analysis-apply" })
+        else if (dialog.kind === "rule-import") activeDialog = h(ImportRulesDialog, { ...common, dialog, key: "rule-import" })
       }
 
       return h(React.Fragment, null,
@@ -1065,7 +1202,23 @@ window.__ModuleLoader__.load({
               onClick: () => { void submitAction({ action: "analysis.start" }, "已发起规则解析会话") },
             }, analysis?.status === "running" ? "解析中…" : "一键解析"),
             h(Button, { size: "sm", variant: "outline", onClick: () => openDialog({ kind: "history" }) }, "历史版本 · revision " + (Number.isFinite(doc.revision) ? doc.revision : 0)),
+            h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: exportRules }, "导出规则"),
+            h(Button, {
+              size: "sm",
+              variant: "outline",
+              disabled: busy || initializationPending,
+              onClick: () => { setImportError(""); if (importInputRef.current) importInputRef.current.click() },
+            }, "导入规则"),
           ),
+          h("input", {
+            ref: importInputRef,
+            type: "file",
+            accept: ".json,application/json",
+            style: { display: "none" },
+            "aria-label": "选择规则导出文件",
+            onChange: handleImportFileChange,
+          }),
+          importError ? h("p", { className: "rcx-error", role: "alert" }, importError) : null,
           loadError ? h("p", { className: "rcx-error", role: "alert" }, loadError) : null,
           tab === "L0" ? renderL0() : renderL1(),
           h("p", { className: "rcx-footer-note" },
@@ -1096,7 +1249,7 @@ window.__ModuleLoader__.load({
     const inject = ["slots", "uiWorkspace"]
     exports.apply = apply
     exports.inject = inject
-    exports.__testing = { findRuleReferences }
+    exports.__testing = { findRuleReferences, buildRuleExportData, parseRuleExportFile }
     return module.exports
   },
 })
