@@ -1,7 +1,8 @@
 {
   "name": "dsh-rule-context",
-  "version": "1.4.0",
+  "version": "1.4.2",
   "description": "为 DeepSeek Harness 提供用户级与项目级规则的 L0/L1 分级管理、按需加载与一键只读解析：每次会话自动加载 L0 规则底座，L1 规则按任务分类加载，并可生成结构化优化建议。",
+  "icon": "icon.svg",
   "license": "MIT",
   "author": "kevin93127",
   "repository": {
@@ -18,16 +19,22 @@
     "rule-context"
   ],
   "type": "module",
+  "engines": {
+    "dsh": ">=0.2.3-alpha.4"
+  },
   "main": "index.mjs",
   "exports": {
     ".": "./index.mjs",
     "./client": "./client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.mjs",
     "client.js",
     "cordis.patch.yml",
+    "icon.svg",
+    "locale/*.json",
     "README.md",
     "LICENSE",
     "docs"
@@ -44,6 +51,13 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-settings"
       ]
+    },
+    "compatibility": {
+      "dsh": ">=0.2.3-alpha.4",
+      "dshReleases": {
+        "0.2.3-alpha.4": "compatible",
+        "0.3.0-rc.2": "compatible"
+      }
     }
   }
 }
