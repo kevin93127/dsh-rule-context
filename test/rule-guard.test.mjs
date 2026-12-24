@@ -449,3 +449,41 @@ test('插件内置 L0 范围变化规则；加载新 skill 或 20 次工具调�
   assert.equal(skillBlocked.kind, 'deny')
   assert.match(skillBlocked.reason, /加载了新的 skill/)
 }))
+
+test('一键优化应用前强制校验 L0 预算 12000：超限须精简或降级，旧草稿在 apply 时同样拒绝', () => {
+  const original = {
+    revision: 0,
+    categories: [{ id: 'c1', name: '代码改动', description: '' }],
+    rules: [{ id: 'r1', number: 1, level: 'L0', title: '超长规则', content: '甲'.repeat(12050) }],
+  }
+  const report = {
+    findings: [{ id: 'F1', kind: 'redundant', ruleIds: ['r1'], evidence: '甲', description: 'L0 超限', suggestion: '精简' }],
+  }
+  const state = { id: 'analysis-budget', snapshot: original, report }
+  const change = (content, extra = {}) => ({
+    action: 'rule.update', id: 'r1', title: '超长规则', content, addresses: ['F1'], ...extra,
+  })
+  assert.throws(
+    () => plugin.normalizeAnalysisDraft(state, { analysisId: state.id, summary: '改为同义扩写', changes: [change('乙'.repeat(12100))] }),
+    /应用后 L0 .*超过上限 12000.*精简、合并.*rule\.move/,
+  )
+  const shortened = plugin.normalizeAnalysisDraft(state, {
+    analysisId: state.id, summary: '精简到预算内', changes: [change('丙'.repeat(9000))],
+  })
+  assert.ok(shortened.l0Before > 12000)
+  assert.ok(shortened.l0After <= 12000)
+  assert.equal(shortened.l0Budget, 12000)
+
+  const downgraded = plugin.normalizeAnalysisDraft(state, {
+    analysisId: state.id,
+    summary: '降级到对应 L1',
+    changes: [{ action: 'rule.move', id: 'r1', level: 'L1', categoryId: 'c1', addresses: ['F1'] }],
+  })
+  assert.equal(downgraded.l0After, 0)
+
+  const oldDraftState = {
+    status: 'done', revision: 0, snapshot: structuredClone(original),
+    draft: { changes: [{ action: 'rule.update', id: 'r1', title: '超长规则', content: '丁'.repeat(12100) }] },
+  }
+  assert.throws(() => plugin.applyAnalysisDraft(original, oldDraftState), /应用后 L0 .*超过上限 12000/)
+})

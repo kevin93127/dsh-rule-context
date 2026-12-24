@@ -845,6 +845,9 @@ window.__ModuleLoader__.load({
         h("div", { className: "rcx-form" },
           h("p", { className: "rcx-message" }, "将把解析会话提交的 " + changes.length + " 项改动一次性应用到当前规则。确认后 revision 从 " + currentRevision + " 变为 " + (currentRevision + 1) + "，应用前的状态会记入「历史版本」，可以恢复。"),
           draft?.summary ? h("p", { className: "rcx-analysis-summary" }, "优化稿结论：" + draft.summary) : null,
+          Number.isFinite(draft?.l0After)
+            ? h("p", { className: "rcx-help" }, "L0 字数预算：应用前约 " + draft.l0Before + " → 应用后约 " + draft.l0After + " / " + draft.l0Budget + " 字。")
+            : null,
           h("div", { className: "rcx-apply-list" },
             changes.map((change, index) => {
               const beforeRule = Array.isArray(doc?.rules) ? doc.rules.find(item => item.id === change?.id) : null

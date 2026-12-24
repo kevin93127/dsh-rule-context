@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Rule Context (dsh-rule-context)",
-    "description": "L0/L1 rule management for DeepSeek Harness with on-demand loading, per-turn route and skill-catalog review gates, optional rule confirmation/execution guards, reference hints, import/export, one-click analysis with robustness, generalization and finding-coverage recheck loops, and a built-in L0 scope-change reroute rule that invalidates stale routing after new skill loads or extended tool use."
+    "description": "L0/L1 rule management for DeepSeek Harness with on-demand loading, per-turn route and skill-catalog review gates, optional rule confirmation/execution guards, reference hints, import/export, one-click analysis with robustness, generalization and finding-coverage recheck loops, a built-in L0 scope-change reroute rule, and a hard 12000-character L0 budget check for optimization drafts."
   }
 }

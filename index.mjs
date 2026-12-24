@@ -46,6 +46,12 @@ const BUILTIN_SCOPE_ROUTING_RULE = [
 ].join('\n')
 const BUILD_OR_TEST_COMMAND = /(?:^|[\n;&|])\s*\(?\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:dotnet\s+(?:build|test|publish)|msbuild\b|npm\s+(?:run\s+)?(?:build|test)|pnpm\s+(?:run\s+)?(?:build|test)|yarn\s+(?:run\s+)?(?:build|test)|bun\s+(?:run\s+)?(?:build|test)|npx\s+(?:tsc|vue-tsc|vite\s+build|jest|vitest)|tsc\b|vue-tsc\b|vite\s+build|jest\b|vitest\b|pytest\b|go\s+(?:build|test)|cargo\s+(?:build|test)|mvn\s+(?:test|package|verify)|gradlew?\s+(?:build|test)|make(?:\s|$))/i
 
+function l0CharCount(doc) {
+  return (Array.isArray(doc?.rules) ? doc.rules : [])
+    .filter(rule => rule?.level === 'L0')
+    .reduce((sum, rule) => sum + String(rule.title ?? '').length + String(rule.content ?? '').length, 0)
+}
+
 function dshHome() {
   return process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
 }
@@ -1496,7 +1502,7 @@ export function quickCheck(doc) {
     }
   }
   const l0 = rules.filter(rule => rule.level === 'L0')
-  const l0Chars = l0.reduce((sum, rule) => sum + String(rule.title ?? '').length + String(rule.content ?? '').length + 8, 0)
+  const l0Chars = l0CharCount({ rules })
   if (l0Chars > L0_BUDGET) issues.push({ kind: 'l0-budget', ruleIds: l0.map(rule => rule.id), message: `L0 规则约 ${l0Chars} 字，超过建议上限 ${L0_BUDGET} 字。` })
   return {
     issues,
@@ -1662,6 +1668,7 @@ export function applyRuleImport(doc, payload, mode = 'replace') {
 function buildAnalysisPrompt(state) {
   const scope = currentScope()
   const baseline = Array.isArray(state.baseline?.findings) ? state.baseline.findings : []
+  const l0Chars = l0CharCount(state.snapshot)
   const lines = [
     '你收到一条由 rule-context 插件发起的「规则一键解析」只读分析任务。',
     `分析范围：${analysisScopeLabel()}；规则库 revision ${state.revision}。`,
@@ -1683,6 +1690,11 @@ function buildAnalysisPrompt(state) {
     '- robustness 的 suggestion 应指出如何把原文改为明确、可判定的规则；如果适合加结构化执行门禁，可在优化稿中给 rule.update 提供可选的 guard: {"confirmBefore":["edit","build"]}（可用值仅 edit、build），并在 reason 中说明。不要只针对某一次事故写死规则内容。',
     '- generalization 的 suggestion 要说明哪些部分是跨类型通用的、提取后原 L1 还保留什么。多个规则共用一个通用核心时，ruleIds 引用全部来源规则；不要简单把整个 L1 规则搬走。',
     '- 没有把握的内容写入 uncertainties；不要编造。没有发现问题时 findings 可为空数组。',
+    '',
+    `【L0 预算】当前 L0 约 ${l0Chars} 字 / 上限 ${L0_BUDGET} 字。`,
+    ...(l0Chars > L0_BUDGET
+      ? ['- 当前已超出 L0 预算，本轮必须把精简 L0 作为明确目标：提出可执行的 `rule.update` 压缩/合并、`rule.move` 到适合的 L1 分类、删除重复或移出细节等建议，使优化稿应用后 L0 回到 12000 字以内；只新增内容而不减量的建议不可接受。']
+      : ['- 任何改动建议都必须保证优化稿应用后的 L0 总字数不超过 12000；需要新增 L0 内容时必须同时指出可精简、合并或降级的部分。']),
     '',
     ...(baseline.length > 0
       ? [
@@ -1922,7 +1934,12 @@ export function normalizeAnalysisDraft(state, payload) {
       fail(`优化稿未交代所有解析发现，未覆盖：${missing.join('、')}。请为每条 finding 至少提供一条带 addresses 的改动，或在 unresolved 中说明原因`)
     }
   }
-  return { summary, changes, unresolved, submittedAt: new Date().toISOString() }
+  const l0Before = l0CharCount(state.snapshot)
+  const l0After = l0CharCount(scratch)
+  if (l0After > L0_BUDGET) {
+    fail(`优化稿应用后 L0 约 ${l0After} 字，超过上限 ${L0_BUDGET} 字（应用前约 ${l0Before} 字，超出 ${l0After - L0_BUDGET} 字）。请用 rule.update 精简、合并，或用 rule.move 将适合的规则降级为 L1 后再提交。`)
+  }
+  return { summary, changes, unresolved, l0Before, l0After, l0Budget: L0_BUDGET, submittedAt: new Date().toISOString() }
 }
 
 /** 纯函数：把已提交的结构化优化稿一次性应用到当前规则。 */
@@ -1939,6 +1956,10 @@ export function applyAnalysisDraft(doc, state) {
   }
   let next = structuredClone(doc)
   for (const change of state.draft.changes) next = applyAction(next, change)
+  const l0After = l0CharCount(next)
+  if (l0After > L0_BUDGET) {
+    fail(`优化稿应用后 L0 约 ${l0After} 字，超过上限 ${L0_BUDGET} 字（超出 ${l0After - L0_BUDGET} 字）。请重新解析，并通过精简、合并或降级到 L1 的改动把 L0 压到 ${L0_BUDGET} 字以内。`)
+  }
   next.revision = revision + 1
   next.updatedAt = new Date().toISOString()
   return next
@@ -2104,10 +2125,15 @@ async function requestAnalysisDraft(ctx, doc) {
   const persisting = (Array.isArray(state.report.findings) ? state.report.findings : [])
     .filter((finding, index) => Array.isArray(finding.priorFindingIds) && finding.priorFindingIds.length > 0)
     .map((finding) => analysisFindingId(finding, state.report.findings.indexOf(finding)))
+  const l0Chars = l0CharCount(state.snapshot)
   const promptText = [
     '请基于你刚才的规则解析报告，给出一份可直接应用的规则优化稿，并调用工具 rule_context_analysis_draft_submit 提交结构化改动。',
     `分析状态文件：${rulePaths().analysis}（里面包含 snapshot 与 report）。`,
     '只展示建议并提交草稿，不要写文件，也不要修改任何规则；用户在规则管理页预览并确认后才会应用。',
+    `【L0 预算硬限制】当前 L0 约 ${l0Chars} 字 / 上限 ${L0_BUDGET} 字。优化稿应用后的 L0 不得超过 ${L0_BUDGET} 字，服务端会按全部改动后的文档重新计算并拒绝超限的优化稿。`
+      + (l0Chars > L0_BUDGET
+        ? `当前已超出 ${l0Chars - L0_BUDGET} 字：本轮必须用 rule.update 精简/合并或 rule.move 降级到合适的 L1 分类等改动，把 L0 压回 ${L0_BUDGET} 字以内，不能只继续扩写 L0。`
+        : '若需要新增或扩写 L0，必须同时在优化稿中给出等量或更多的精简、合并或降级改动。'),
     '请在对话中给出：按 finding 逐条说明的修改理由、需要修改的规则（用规则编号和标题标识）、以及完整的优化后规则正文。',
     '同时调用 rule_context_analysis_draft_submit：{"analysisId":"' + state.id + '","summary":"优化稿的简短说明","changes":[{"action":"rule.update","id":"rule-...","title":"...","content":"...","addresses":["F1"],"reason":"..."}],"unresolved":[]}。',
     'changes 支持与设置页相同的 action：rule.update / rule.move / rule.delete / rule.add / category.add / category.update / category.delete；每条可带 reason。只能引用快照中真实存在的 id，不得编造 id。',
