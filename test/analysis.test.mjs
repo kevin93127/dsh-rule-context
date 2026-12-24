@@ -106,6 +106,9 @@ test('一键解析 HTTP 流程：启动新会话、校验提交、报告展示�
   assert.equal(calls.create.cwd, home)
   assert.match(calls.prompts[0].content[0].text, /rule_context_analysis_submit/)
   assert.match(calls.prompts[0].content[0].text, /analysis\.json/)
+  assert.match(calls.prompts[0].content[0].text, /severity/)
+  assert.match(calls.prompts[0].content[0].text, /宁缺毋滥/)
+  assert.match(calls.prompts[0].content[0].text, /收敛标准/)
 
   const state = await T.readAnalysisState()
   assert.equal(state.snapshot.rules.length, 1)
@@ -126,6 +129,8 @@ test('一键解析 HTTP 流程：启动新会话、校验提交、报告展示�
   const got = await request(ctx, 'GET')
   assert.equal(got.json.analysis.status, 'done')
   assert.equal(got.json.analysis.report.summary, '总体结论')
+  assert.equal(got.json.analysis.report.findings[0].severity, 'major')
+  assert.equal(got.json.analysis.report.convergence.status, 'needs-work')
   assert.equal(got.json.quickCheck.stats.rules, 1)
 
   const originalPrompt = ctx.sessionController.prompt
@@ -146,6 +151,9 @@ test('一键解析 HTTP 流程：启动新会话、校验提交、报告展示�
   assert.equal(draft.statusCode, 200)
   assert.equal(calls.prompts.length, 2)
   assert.match(calls.prompts[1].content[0].text, /优化稿/)
+  assert.match(calls.prompts[1].content[0].text, /只处理 severity 为 blocker 或 major/)
+  assert.match(calls.prompts[1].content[0].text, /最小必要改动/)
+  assert.match(calls.prompts[1].content[0].text, /minor 仅记录，无需覆盖/)
   assert.ok(draft.json.analysis.draftAt)
   const duplicateAfterDone = await request(ctx, 'POST', { action: 'analysis.draft', expectedRevision: doc.revision })
   assert.equal(duplicateAfterDone.statusCode, 200)
@@ -368,4 +376,19 @@ test('rule_context_edit 受控写工具：expectedRevision 门禁、一次原子
   const history = await T.readHistory()
   assert.equal(history[history.length - 1].summary, '会话内批量改规则')
   assert.equal(history[history.length - 1].revision, doc.revision)
+}))
+
+test('已收敛报告不得再生成优化稿', () => withHome(async () => {
+  const { ctx, calls } = makeCtx()
+  const snapshot = { revision: 0, categories: [], rules: [{ id: 'r1', number: 1, level: 'L0', title: '规则', content: '原文' }] }
+  const state = { id: 'analysis-converged', status: 'done', revision: 0, sessionId: 'analysis-session-1', snapshot }
+  state.report = plugin.normalizeAnalysisReport(state, {
+    analysisId: state.id,
+    summary: '已收敛，无需继续优化',
+    findings: [{ kind: 'other', severity: 'minor', ruleIds: ['r1'], evidence: '原文', description: '轻微建议', suggestion: '可选' }],
+  })
+  assert.equal(state.report.convergence.status, 'converged')
+  await T.writeAnalysisState(state)
+  await assert.rejects(() => T.requestAnalysisDraft(ctx, snapshot), /已达收敛条件/)
+  assert.equal(calls.prompts.length, 0)
 }))

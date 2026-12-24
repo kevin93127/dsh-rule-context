@@ -83,3 +83,13 @@ test('一键解析结果与优化稿由独立弹窗查看，生成优化稿与�
   assert.match(source, /action\?\.action !== "analysis\.draft"\) setDialog\(null\)/)
   assert.match(source, /dialog\.kind === "analysis-report"/)
 })
+
+test('解析弹窗显示严重度与收敛提示，converged 报告不再提供生成优化稿按钮', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /ANALYSIS_SEVERITY_LABELS = \{ blocker: "阻断", major: "重要", minor: "轻微" \}/)
+  assert.match(source, /严重度：阻断 /)
+  assert.match(source, /已达收敛条件：没有 blocker\/major/)
+  assert.match(source, /const converged = report\.convergence\?\.status === "converged"/)
+  assert.match(source, /!stale && !converged/)
+  assert.match(source, /ANALYSIS_SEVERITY_LABELS\[finding\.severity\] \|\| "未分级"/)
+})

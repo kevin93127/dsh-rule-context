@@ -487,3 +487,59 @@ test('一键优化应用前强制校验 L0 预算 12000：超限须精简或降�
   }
   assert.throws(() => plugin.applyAnalysisDraft(original, oldDraftState), /应用后 L0 .*超过上限 12000/)
 })
+
+test('finding 严重度与收敛判定：仅有 minor 且 L0 未超预算才收敛，超预算或存在 blocker/major 不收敛', () => {
+  const snapshot = { revision: 0, rules: [{ id: 'r1', number: 1, level: 'L0', title: '规则', content: '原文' }], categories: [], nextNumber: 2 }
+  const state = { id: 'analysis-severity', snapshot }
+  const make = (findings) => plugin.normalizeAnalysisReport(state, { analysisId: state.id, summary: '结论', findings })
+  const minor = { kind: 'robustness', severity: 'minor', ruleIds: ['r1'], evidence: '原文', description: '低风险措辞建议', suggestion: '可选调整' }
+  const onlyMinor = make([minor])
+  assert.equal(onlyMinor.findings[0].severity, 'minor')
+  assert.deepEqual(onlyMinor.severityCounts, { blocker: 0, major: 0, minor: 1 })
+  assert.equal(onlyMinor.convergence.status, 'converged')
+  assert.equal(onlyMinor.convergence.actionableCount, 0)
+
+  const mixed = make([{ ...minor, severity: 'blocker' }, { ...minor, severity: 'major' }])
+  assert.deepEqual(mixed.severityCounts, { blocker: 1, major: 1, minor: 0 })
+  assert.equal(mixed.convergence.status, 'needs-work')
+  assert.equal(mixed.convergence.actionableCount, 2)
+  assert.throws(() => make([{ ...minor, severity: 'critical' }]), /severity 必须是 blocker、major、minor 之一/)
+
+  const legacy = make([{ kind: 'other', ruleIds: ['r1'], evidence: '原文', description: '旧格式', suggestion: '建议' }])
+  assert.equal(legacy.findings[0].severity, 'major')
+  assert.equal(legacy.convergence.status, 'needs-work')
+
+  const overSnapshot = { ...snapshot, rules: [{ ...snapshot.rules[0], content: '字'.repeat(12001) }] }
+  const over = plugin.normalizeAnalysisReport({ id: 'analysis-over', snapshot: overSnapshot }, {
+    analysisId: 'analysis-over', summary: '超预算', findings: [minor],
+  })
+  assert.equal(over.convergence.status, 'needs-work')
+  assert.equal(over.convergence.l0OverBudget, true)
+
+  const convergedState = { id: state.id, snapshot, report: onlyMinor }
+  assert.throws(() => plugin.normalizeAnalysisDraft(convergedState, {
+    analysisId: state.id, summary: '不应生成', changes: [{ action: 'rule.update', id: 'r1', title: '规则', content: '新内容', addresses: ['F1'] }],
+  }), /已达收敛条件/)
+})
+
+test('优化稿只强制覆盖 blocker/major；minor 可留作观察，但不能单独驱动改动', () => {
+  const snapshot = { revision: 0, rules: [{ id: 'r1', number: 1, level: 'L0', title: '规则', content: '原文' }], categories: [], nextNumber: 2 }
+  const report = {
+    findings: [
+      { id: 'F1', kind: 'robustness', severity: 'major', ruleIds: ['r1'], evidence: '原文', description: '重要问题', suggestion: '修正' },
+      { id: 'F2', kind: 'other', severity: 'minor', ruleIds: ['r1'], evidence: '原文', description: '轻微建议', suggestion: '可选' },
+    ],
+  }
+  const state = { id: 'analysis-actionable', snapshot, report }
+  const change = { action: 'rule.update', id: 'r1', title: '规则', content: '修订后', addresses: ['F1'] }
+  const accepted = plugin.normalizeAnalysisDraft(state, { analysisId: state.id, summary: '只修重要问题', changes: [change] })
+  assert.equal(accepted.changes.length, 1)
+  assert.deepEqual(accepted.unresolved, [])
+  assert.throws(() => plugin.normalizeAnalysisDraft(state, {
+    analysisId: state.id, summary: '只修轻微项', changes: [{ ...change, addresses: ['F2'] }],
+  }), /只引用了轻微（minor）finding/)
+  assert.throws(() => plugin.normalizeAnalysisDraft({ ...state, report: { findings: [
+    ...report.findings,
+    { id: 'F3', kind: 'conflict', severity: 'blocker', ruleIds: ['r1'], evidence: '原文', description: '漏掉阻断项', suggestion: '修复' },
+  ] } }, { analysisId: state.id, summary: '漏掉 blocker', changes: [change] }), /未覆盖：F3/)
+})

@@ -20,6 +20,7 @@ const INIT_TIMEOUT_MS = 10 * 60 * 1000
 const ANALYSIS_TIMEOUT_MS = 15 * 60 * 1000
 const L0_BUDGET = 12000
 const ANALYSIS_KINDS = new Set(['duplicate', 'conflict', 'redundant', 'routing', 'robustness', 'generalization', 'other'])
+const ANALYSIS_SEVERITIES = new Set(['blocker', 'major', 'minor'])
 const GENERATED_NOTICE = '<!-- 本文件由 DSH 规则管理插件（rule-context）依据 rules/rules.json 自动生成；请勿手工编辑，改动会被下次保存覆盖。 -->'
 const LEGACY_RULE_TITLE = '原有规则（自动导入）'
 let hostContext = null
@@ -45,6 +46,10 @@ const BUILTIN_SCOPE_ROUTING_RULE = [
   '- 插件在成功加载新 skill、或距上次路由达到复核阈值后，会把旧路由视为过期；写入/构建前按提示重新调用 `rule_context_load`。',
 ].join('\n')
 const BUILD_OR_TEST_COMMAND = /(?:^|[\n;&|])\s*\(?\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:dotnet\s+(?:build|test|publish)|msbuild\b|npm\s+(?:run\s+)?(?:build|test)|pnpm\s+(?:run\s+)?(?:build|test)|yarn\s+(?:run\s+)?(?:build|test)|bun\s+(?:run\s+)?(?:build|test)|npx\s+(?:tsc|vue-tsc|vite\s+build|jest|vitest)|tsc\b|vue-tsc\b|vite\s+build|jest\b|vitest\b|pytest\b|go\s+(?:build|test)|cargo\s+(?:build|test)|mvn\s+(?:test|package|verify)|gradlew?\s+(?:build|test)|make(?:\s|$))/i
+
+function isActionableFinding(finding) {
+  return finding?.severity !== 'minor'
+}
 
 function l0CharCount(doc) {
   return (Array.isArray(doc?.rules) ? doc.rules : [])
@@ -1675,7 +1680,7 @@ function buildAnalysisPrompt(state) {
     `本次分析状态与规则快照保存在：${rulePaths().analysis}`,
     '请先用 read 完整读取该 JSON，并且只分析其中的 snapshot。',
     '',
-    '目标：找出随着规则长期积累而出现的上下文质量问题：',
+    '目标：找出随着规则长期积累而出现的上下文质量问题（以下类别只是检查视角，不是必须逐项填满的清单）：',
     '- duplicate：重复规则（内容重复、标题重复或覆盖范围相同）；',
     '- conflict：规则之间互相矛盾；',
     '- redundant：冗余、不必要的细节，或可以合并、精炼的规则；',
@@ -1686,15 +1691,18 @@ function buildAnalysisPrompt(state) {
     '',
     '要求：',
     '- 只读分析。不要修改任何文件，不要调用规则管理 API，也不要自动应用任何改动。',
+    '- 宁缺毋滥：只报告有具体原文 evidence、修复可落地且收益明确的实质问题。纯措辞偏好、假设性极端情况、无实际影响的“可能”问题，以及不必改的细节不要列为 finding；如果只有 minor 或没有实质问题，findings 传空数组并在 summary 说明已收敛。',
+    '- 每条 finding 必须标注 severity：blocker（会导致错误执行、硬冲突、安全/授权边界失效，必须本轮修复）、major（会给执行带来实质歧义、重复维护或明显成本，应修复）、minor（低风险措辞/精简建议，仅记录，不进入优化稿）。severity 只能是 blocker、major、minor 之一。',
     '- 每条 finding 必须至少引用一条真实 rule id，并提供原文 evidence 和可执行的 suggestion。',
     '- robustness 的 suggestion 应指出如何把原文改为明确、可判定的规则；如果适合加结构化执行门禁，可在优化稿中给 rule.update 提供可选的 guard: {"confirmBefore":["edit","build"]}（可用值仅 edit、build），并在 reason 中说明。不要只针对某一次事故写死规则内容。',
     '- generalization 的 suggestion 要说明哪些部分是跨类型通用的、提取后原 L1 还保留什么。多个规则共用一个通用核心时，ruleIds 引用全部来源规则；不要简单把整个 L1 规则搬走。',
-    '- 没有把握的内容写入 uncertainties；不要编造。没有发现问题时 findings 可为空数组。',
+    '- 没有把握的内容写入 uncertainties；不要编造。',
     '',
     `【L0 预算】当前 L0 约 ${l0Chars} 字 / 上限 ${L0_BUDGET} 字。`,
     ...(l0Chars > L0_BUDGET
       ? ['- 当前已超出 L0 预算，本轮必须把精简 L0 作为明确目标：提出可执行的 `rule.update` 压缩/合并、`rule.move` 到适合的 L1 分类、删除重复或移出细节等建议，使优化稿应用后 L0 回到 12000 字以内；只新增内容而不减量的建议不可接受。']
       : ['- 任何改动建议都必须保证优化稿应用后的 L0 总字数不超过 12000；需要新增 L0 内容时必须同时指出可精简、合并或降级的部分。']),
+    '- 收敛标准：当没有 blocker / major 且 L0 未超预算时，说明已收敛，不要为了保留 findings 或凑类别继续报告低价值问题；在 summary 中写明「已收敛 / 无需继续优化」。',
     '',
     ...(baseline.length > 0
       ? [
@@ -1702,18 +1710,19 @@ function buildAnalysisPrompt(state) {
           JSON.stringify(baseline.map((finding, index) => ({
             id: analysisFindingId(finding, index),
             kind: finding.kind,
+            severity: finding.severity ?? 'major',
             ruleIds: finding.ruleIds,
             description: finding.description,
           }))),
           '- 仍存在的问题：在本轮对应 finding 的 priorFindingIds 中填入上轮 id（一条新 finding 可对应多条旧 finding）；',
           '- 已不再存在的问题：把上轮 id 填入顶层 resolvedFindingIds；所有基线 id 必须且只能在 priorFindingIds 或 resolvedFindingIds 中出现，不能遗漏或重叠；',
           '- 不确定是否已解决时按仍存在处理（写入 priorFindingIds），并把不确定点写入 uncertainties，不要强行归为已解决。',
-          '- 新发现的问题 priorFindingIds 传 []。新增的 priorFindingIds / resolvedFindingIds 不改变原有 finding 的 kind、ruleIds、evidence、description、suggestion 要求。',
+          '- 新发现的问题 priorFindingIds 传 []。新增的 priorFindingIds / resolvedFindingIds 不改变原有 finding 的 kind、severity、ruleIds、evidence、description、suggestion 要求。',
         ]
       : ['- 没有上一轮已应用报告：每个 finding 的 priorFindingIds 传 []，顶层 resolvedFindingIds 传 []。']),
     '',
     '完成后必须调用工具 rule_context_analysis_submit，参数结构：',
-    `{"analysisId":"${state.id}","summary":"不超过 300 字的结论","findings":[{"kind":"duplicate","ruleIds":["rule-..."],"evidence":"原文片段","description":"问题说明","suggestion":"建议","priorFindingIds":[]}],"resolvedFindingIds":[],"uncertainties":["未确认的点"]}`,
+    `{"analysisId":"${state.id}","summary":"不超过 300 字的结论","findings":[{"kind":"duplicate","severity":"major","ruleIds":["rule-..."],"evidence":"原文片段","description":"问题说明","suggestion":"建议","priorFindingIds":[]}],"resolvedFindingIds":[],"uncertainties":["未确认的点"]}`,
     '提交工具会保存报告并刷新规则管理页的解析结果。不要把分析结果只写在回复里。',
   ]
   if (scope.kind === 'project') lines.splice(3, 0, `工作区：${scope.workspaceTitle || basename(scope.workspacePath)}（${scope.workspacePath}）`)
@@ -1814,6 +1823,8 @@ export function normalizeAnalysisReport(state, payload) {
     if (!isRecord(item)) fail(`findings[${index}] 必须是对象`)
     const kind = String(item.kind ?? '')
     if (!ANALYSIS_KINDS.has(kind)) fail(`findings[${index}].kind 必须是 ${[...ANALYSIS_KINDS].join('、')} 之一`)
+    const severity = item.severity === undefined ? 'major' : String(item.severity)
+    if (!ANALYSIS_SEVERITIES.has(severity)) fail(`findings[${index}].severity 必须是 ${[...ANALYSIS_SEVERITIES].join('、')} 之一`)
     if (!Array.isArray(item.ruleIds) || item.ruleIds.length === 0) fail(`findings[${index}] 至少需要引用一条规则 id`)
     const ruleIds = [...new Set(item.ruleIds.map(id => String(id)))]
     if (ruleIds.some(id => !knownIds.has(id))) fail(`findings[${index}] 引用了本次快照中不存在的规则 id`)
@@ -1829,6 +1840,7 @@ export function normalizeAnalysisReport(state, payload) {
     return {
       id: `F${index + 1}`,
       kind,
+      severity,
       ruleIds,
       evidence: cleanAnalysisText(item.evidence, `findings[${index}].evidence`, 4000),
       description: cleanAnalysisText(item.description, `findings[${index}].description`, 4000),
@@ -1863,9 +1875,23 @@ export function normalizeAnalysisReport(state, payload) {
         newCount: findings.filter(finding => finding.priorFindingIds.length === 0).length,
       }
     : null
+  const severityCounts = { blocker: 0, major: 0, minor: 0 }
+  for (const finding of findings) severityCounts[finding.severity] += 1
+  const l0Chars = l0CharCount(state.snapshot)
+  const l0OverBudget = l0Chars > L0_BUDGET
+  const actionableCount = severityCounts.blocker + severityCounts.major
+  const convergence = {
+    status: actionableCount === 0 && !l0OverBudget ? 'converged' : 'needs-work',
+    actionableCount,
+    l0Chars,
+    l0Budget: L0_BUDGET,
+    l0OverBudget,
+  }
   return {
     summary,
     findings,
+    severityCounts,
+    convergence,
     uncertainties,
     ...(comparison ? { comparison } : {}),
     submittedAt: new Date().toISOString(),
@@ -1877,12 +1903,16 @@ export function normalizeAnalysisDraft(state, payload) {
   if (!isRecord(payload)) fail('提交必须是一个对象')
   if (payload.analysisId !== state.id) fail('analysisId 与当前规则解析任务不匹配', 409)
   if (state.appliedAt) fail('这份规则解析的优化稿已应用，请重新解析', 409)
+  if (state.report?.convergence?.status === 'converged') {
+    fail('本轮解析已达收敛条件（没有 blocker/major，且 L0 在预算内），无需继续生成优化稿', 409)
+  }
   if (!Array.isArray(payload.changes) || payload.changes.length === 0) fail('changes 必须是非空数组')
   if (payload.changes.length > 50) fail('changes 最多 50 条')
   const summary = cleanOptional(payload.summary, 'summary')
   if (summary.length > 2000) fail('summary 过长（最多 2000 字）')
   const reportFindings = Array.isArray(state.report?.findings) ? state.report.findings : []
   const findingIds = new Set(reportFindings.map((finding, index) => analysisFindingId(finding, index)))
+  const actionableFindingIds = new Set(reportFindings.filter(isActionableFinding).map((finding, index) => analysisFindingId(finding, reportFindings.indexOf(finding))))
   let scratch = structuredClone(state.snapshot)
   const changes = []
   const addressedFindingIds = new Set()
@@ -1903,6 +1933,9 @@ export function normalizeAnalysisDraft(state, payload) {
       const unknown = addresses.filter(id => !findingIds.has(id))
       if (unknown.length > 0) fail(`changes[${index}].addresses 引用了不存在的 finding id：${unknown.join('、')}`)
       for (const id of addresses) addressedFindingIds.add(id)
+      if (addresses.every(id => !actionableFindingIds.has(id))) {
+        fail(`changes[${index}].addresses 只引用了轻微（minor）finding，不应为轻微项生成优化稿`)
+      }
     } else if (rawAddresses !== undefined && !Array.isArray(rawAddresses)) {
       fail(`changes[${index}].addresses 必须是数组`)
     }
@@ -1929,9 +1962,9 @@ export function normalizeAnalysisDraft(state, payload) {
       if (unresolved.some(entry => entry.findingId === findingId)) fail(`unresolved 重复引用 finding ${findingId}`)
       unresolved.push({ findingId, reason: cleanRequired(item.reason, `unresolved[${index}].reason`) })
     }
-    const missing = [...findingIds].filter(id => !addressedFindingIds.has(id) && !unresolved.some(entry => entry.findingId === id))
+    const missing = [...actionableFindingIds].filter(id => !addressedFindingIds.has(id) && !unresolved.some(entry => entry.findingId === id))
     if (missing.length > 0) {
-      fail(`优化稿未交代所有解析发现，未覆盖：${missing.join('、')}。请为每条 finding 至少提供一条带 addresses 的改动，或在 unresolved 中说明原因`)
+      fail(`优化稿未覆盖所有 blocker/major finding，未覆盖：${missing.join('、')}。请为每条 blocker/major finding 至少提供一条带 addresses 的改动，或在 unresolved 中说明原因；minor 仅记录，不要求覆盖`)
     }
   }
   const l0Before = l0CharCount(state.snapshot)
@@ -2002,13 +2035,14 @@ export function createAnalysisSubmitTool() {
             additionalProperties: false,
             properties: {
               kind: { type: 'string', enum: [...ANALYSIS_KINDS] },
+              severity: { type: 'string', enum: [...ANALYSIS_SEVERITIES], description: 'blocker 必须本轮修复；major 应当修复；minor 仅记录，不进入优化稿。' },
               ruleIds: { type: 'array', items: { type: 'string' }, minItems: 1 },
               evidence: { type: 'string' },
               description: { type: 'string' },
               suggestion: { type: 'string' },
               priorFindingIds: { type: 'array', items: { type: 'string' }, description: '上一轮已应用报告中仍存在的 finding id；新问题传 []。' },
             },
-            required: ['kind', 'ruleIds', 'evidence', 'description', 'suggestion'],
+            required: ['kind', 'severity', 'ruleIds', 'evidence', 'description', 'suggestion'],
           },
         },
         resolvedFindingIds: { type: 'array', items: { type: 'string' }, description: '已确认不再存在的上一轮 finding id。' },
@@ -2119,28 +2153,33 @@ async function requestAnalysisDraft(ctx, doc) {
   if (!state || state.status !== 'done' || !state.report) fail('当前没有已完成的规则解析报告，请先运行一键解析', 409)
   if (state.revision !== (Number.isFinite(doc.revision) ? doc.revision : 0)) fail('规则已变化，解析报告已过期，请重新解析', 409)
   if (state.draftAt) return state
+  if (state.report?.convergence?.status === 'converged') {
+    fail('本轮解析已达收敛条件（没有 blocker/major，且 L0 在预算内），无需继续生成优化稿', 409)
+  }
   if (draftRequestsInFlight.has(state.id)) fail('优化稿请求已发出，请等待原解析会话生成，不要重复点击', 409)
   if (typeof state.sessionId !== 'string' || state.sessionId === '') fail('原规则解析会话不存在，无法生成优化稿，请重新解析', 409)
   if (typeof ctx?.sessionController?.prompt !== 'function') fail('sessionController 服务不可用', 503)
   const persisting = (Array.isArray(state.report.findings) ? state.report.findings : [])
-    .filter((finding, index) => Array.isArray(finding.priorFindingIds) && finding.priorFindingIds.length > 0)
+    .filter((finding, index) => isActionableFinding(finding) && Array.isArray(finding.priorFindingIds) && finding.priorFindingIds.length > 0)
     .map((finding) => analysisFindingId(finding, state.report.findings.indexOf(finding)))
   const l0Chars = l0CharCount(state.snapshot)
   const promptText = [
     '请基于你刚才的规则解析报告，给出一份可直接应用的规则优化稿，并调用工具 rule_context_analysis_draft_submit 提交结构化改动。',
     `分析状态文件：${rulePaths().analysis}（里面包含 snapshot 与 report）。`,
     '只展示建议并提交草稿，不要写文件，也不要修改任何规则；用户在规则管理页预览并确认后才会应用。',
+    '只处理 severity 为 blocker 或 major 的 finding。minor 仅作为观察记录，不要为 minor 单独生成 change，也不要为了消除 minor 重写规则；blocker/major 才必须被 changes[].addresses 覆盖或放入 unresolved。',
+    '最小必要改动：只改 finding 直接涉及的句子或规则，保留无关原文、结构和措辞；不要顺手全量重写、润色、扩写或重构，不要借优化扩张约束或新增/提升 L0。若无法在不扩大改动的前提下安全修复，放入 unresolved；不要为了满足 finding 覆盖而做无关调整。',
     `【L0 预算硬限制】当前 L0 约 ${l0Chars} 字 / 上限 ${L0_BUDGET} 字。优化稿应用后的 L0 不得超过 ${L0_BUDGET} 字，服务端会按全部改动后的文档重新计算并拒绝超限的优化稿。`
       + (l0Chars > L0_BUDGET
         ? `当前已超出 ${l0Chars - L0_BUDGET} 字：本轮必须用 rule.update 精简/合并或 rule.move 降级到合适的 L1 分类等改动，把 L0 压回 ${L0_BUDGET} 字以内，不能只继续扩写 L0。`
         : '若需要新增或扩写 L0，必须同时在优化稿中给出等量或更多的精简、合并或降级改动。'),
-    '请在对话中给出：按 finding 逐条说明的修改理由、需要修改的规则（用规则编号和标题标识）、以及完整的优化后规则正文。',
+    '请在对话中给出：按 finding 逐条说明的修改理由、需要修改的规则（用规则编号和标题标识）、以及必要的改动差异；不要只展示大段重写后的全文。',
     '同时调用 rule_context_analysis_draft_submit：{"analysisId":"' + state.id + '","summary":"优化稿的简短说明","changes":[{"action":"rule.update","id":"rule-...","title":"...","content":"...","addresses":["F1"],"reason":"..."}],"unresolved":[]}。',
     'changes 支持与设置页相同的 action：rule.update / rule.move / rule.delete / rule.add / category.add / category.update / category.delete；每条可带 reason。只能引用快照中真实存在的 id，不得编造 id。',
-    '每条 change 必须带 addresses 数组，值为它实际解决的 report.findings[].id（可多个）；finding id 取 report.findings[].id，旧报告没有 id 时按顺序为 F1、F2…。每条本轮 finding 必须至少被一个 changes[].addresses 覆盖；确实无法在本轮安全处理、或者不需要改动的，必须放入 unresolved: [{"findingId":"F1","reason":"具体原因"}]。没有解释的遗漏会被服务端拒绝；不要伪造已解决。',
-    ...(persisting.length > 0 ? [`本报告中的 ${persisting.join('、')} 是上一轮已应用后仍存在的问题（priorFindingIds 非空）。请针对这些残留问题重新设计修复，不能重复上一轮无效的同义改写，并同时覆盖本轮新增 finding。`] : []),
-    '对于 robustness finding：在不改变原意的前提下，把模糊条件、例外边界、确认/停止条件写清；如适合，可同时给 rule.update/rule.add 增加 guard: {"confirmBefore":["edit","build"]} 来表达执行门禁。不要针对某个局部事故硬编码规则，保持通用可复用。',
-    '对于 generalization finding：单条 L1 整条都是通用规则时用 rule.move（level:"L0"）提升；从一条或多条 L1 提炼出的共用规则用 rule.add（level:"L0"）新建通用规则，同时用 rule.update 精简来源 L1 中已被提取的重复表述（原分类专属部分必须保留）。不要只写建议而不提交可应用的改动。',
+    '每条 change 必须带 addresses 数组，值为它实际解决的 report.findings[].id（可多个）；finding id 取 report.findings[].id，旧报告没有 id 时按顺序为 F1、F2…。每条 blocker/major finding 必须至少被一个 changes[].addresses 覆盖，或放入 unresolved: [{"findingId":"F1","reason":"具体原因"}]；minor 仅记录，无需覆盖。没有解释的遗漏会被服务端拒绝；不要伪造已解决。',
+    ...(persisting.length > 0 ? [`本报告中的 ${persisting.join('、')} 是上一轮已应用后仍存在的 blocker/major 问题（priorFindingIds 非空）。请针对这些残留问题重新设计最小修复，不能重复上一轮无效的同义改写，并同时覆盖本轮新增的 blocker/major finding。`] : []),
+    '对于 robustness finding：在不改变原意的前提下，只改模糊条件、例外边界、确认/停止条件相关的句子；如适合，可同时给 rule.update/rule.add 增加 guard: {"confirmBefore":["edit","build"]} 来表达执行门禁。不要针对某个局部事故硬编码规则，保持通用可复用。',
+    '对于 generalization finding：仅当提炼明显减少重复且不会丢失业务细节时才处理；单条 L1 整条都是通用规则时用 rule.move（level:"L0"）提升，从多条 L1 提炼共用规则时用 rule.add（level:"L0"）并最小化精简来源 L1 的已提取表述（原分类专属部分必须保留）。避免把通用提炼做成新一轮扩写。',
     '没有可安全应用的改动时请不要调用该工具，只用文字说明。',
   ].join('\n')
   draftRequestsInFlight.add(state.id)

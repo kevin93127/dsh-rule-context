@@ -104,6 +104,9 @@ window.__ModuleLoader__.load({
 .rcx-finding { display:flex; flex-direction:column; gap:4px; padding:10px 12px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm); }
 .rcx-finding-head { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
 .rcx-tag { font-size:12px; line-height:18px; padding:0 6px; border-radius:999px; background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-label-secondary); }
+.rcx-severity-blocker { color:var(--dsw-alias-state-error-primary); }
+.rcx-severity-major { color:var(--dsw-alias-state-warn-label); }
+.rcx-severity-minor { color:var(--dsw-alias-label-tertiary); }
 .rcx-finding-meta { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
 .rcx-issue-list { margin:6px 0 0; padding-left:20px; }
 .rcx-issue { font-size:12px; line-height:20px; color:var(--dsw-alias-label-secondary); }
@@ -192,6 +195,7 @@ window.__ModuleLoader__.load({
       generalization: "通用规则提炼",
       other: "其他",
     }
+    const ANALYSIS_SEVERITY_LABELS = { blocker: "阻断", major: "重要", minor: "轻微" }
 
     function describeAnalysisChange(change, doc) {
       const rules = Array.isArray(doc?.rules) ? doc.rules : []
@@ -890,6 +894,15 @@ window.__ModuleLoader__.load({
       const draftRequested = Boolean(analysis?.draftAt)
       const draft = analysis?.draft
       const hasDraft = Boolean(draft && Array.isArray(draft.changes) && draft.changes.length > 0)
+      const severityCounts = { blocker: 0, major: 0, minor: 0 }
+      let graded = false
+      for (const finding of findings) {
+        if (ANALYSIS_SEVERITY_LABELS[finding.severity]) {
+          severityCounts[finding.severity] += 1
+          graded = true
+        }
+      }
+      const converged = report.convergence?.status === "converged"
       const footer = [
         h(Button, { key: "close", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "关闭"),
         canOpenSession
@@ -905,7 +918,7 @@ window.__ModuleLoader__.load({
           : null,
         hasDraft
           ? h(Button, { key: "draft", variant: "primary", disabled: busy, onClick: onOpenDraft }, "查看优化稿")
-          : (!stale
+          : (!stale && !converged
               ? h(Button, {
                   key: "generate",
                   variant: "primary",
@@ -930,10 +943,20 @@ window.__ModuleLoader__.load({
           report.comparison
             ? h("p", { className: "rcx-analysis-summary" }, "与上一轮已应用报告对比：已解决 " + report.comparison.resolvedCount + " 条，仍存在 " + report.comparison.persistingCount + " 条，新增 " + report.comparison.newCount + " 条。")
             : null,
+          graded
+            ? h("p", { className: "rcx-analysis-summary" }, "严重度：阻断 " + severityCounts.blocker + " 条 / 重要 " + severityCounts.major + " 条 / 轻微 " + severityCounts.minor + " 条。")
+            : null,
+          !report.convergence
+            ? h("p", { className: "rcx-hint" }, "这份报告由旧版本生成，缺少 severity / 收敛判定；请重新「一键解析」后再评估是否需要继续优化。")
+            : null,
+          converged
+            ? h("p", { className: "rcx-hint" }, "已达收敛条件：没有 blocker/major，且 L0 在预算内。剩余轻微项只记录，不建议继续改写规则。")
+            : null,
           findings.length > 0
             ? findings.map((finding, index) => h("div", { className: "rcx-finding", key: "finding-" + index },
                 h("div", { className: "rcx-finding-head" },
                   h("span", { className: "rcx-tag" }, ANALYSIS_KIND_LABELS[finding.kind] || finding.kind),
+                  h("span", { className: "rcx-tag" + (ANALYSIS_SEVERITY_LABELS[finding.severity] ? " rcx-severity-" + finding.severity : "") }, ANALYSIS_SEVERITY_LABELS[finding.severity] || "未分级"),
                   h("span", { className: "rcx-finding-meta" },
                     (finding.id ? "编号 " + finding.id + " · " : "")
                     + "涉及规则：" + (finding.ruleIds || []).join("、")
@@ -964,7 +987,7 @@ window.__ModuleLoader__.load({
           !hasDraft && draftRequested
             ? h("p", { className: "rcx-desc", role: "status" }, "已于 " + formatTime(analysis.draftAt) + " 请求生成优化稿，等待原解析会话提交结构化优化稿…")
             : null,
-          !hasDraft && !draftRequested && !stale
+          !hasDraft && !draftRequested && !stale && !converged
             ? h("p", { className: "rcx-hint" }, "点击「生成优化稿」让原解析会话按 finding 整理可应用改动；不会直接修改规则，生成后可在「查看优化稿」中预览并一键应用。")
             : null,
           error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
@@ -1431,6 +1454,7 @@ window.__ModuleLoader__.load({
         const draft = analysis.draft
         const hasDraft = Boolean(draft && Array.isArray(draft.changes) && draft.changes.length > 0)
         const canViewReport = analysis.status === "done" && Boolean(report)
+        const converged = report?.convergence?.status === "converged"
         const openSession = () => {
           if (clientContext?.uiWorkspace?.openSession && canOpenSession) clientContext.uiWorkspace.openSession(analysis.sessionId)
         }
@@ -1439,6 +1463,7 @@ window.__ModuleLoader__.load({
             h("h3", { className: "rcx-analysis-title" }, "规则解析 · " + statusName),
             h("span", { className: "rcx-count" }, "revision " + analysis.revision),
             stale ? h("span", { className: "rcx-tag rcx-budget-over" }, "已过期") : null,
+            converged ? h("span", { className: "rcx-tag" }, "已收敛") : null,
             h("div", { className: "rcx-analysis-head-actions" },
               canViewReport ? h(Button, { size: "sm", variant: "primary", onClick: () => openDialog({ kind: "analysis-report" }) }, "查看解析结果") : null,
               hasDraft ? h(Button, { size: "sm", variant: "outline", onClick: () => openDialog({ kind: "analysis-apply" }) }, "查看优化稿") : null,
@@ -1454,7 +1479,10 @@ window.__ModuleLoader__.load({
           canViewReport && !hasDraft && draftRequested
             ? h("p", { className: "rcx-desc", role: "status" }, "已请求生成优化稿，完成后可在「查看解析结果」中查看；同一份解析报告不会重复发起生成。")
             : null,
-          canViewReport && !hasDraft && !draftRequested && !stale
+          canViewReport && !hasDraft && !draftRequested && !stale && converged
+            ? h("p", { className: "rcx-hint" }, "已达收敛条件：没有 blocker/major，且 L0 在预算内；剩余轻微项只记录，无需继续生成优化稿。")
+            : null,
+          canViewReport && !hasDraft && !draftRequested && !stale && !converged
             ? h("p", { className: "rcx-hint" }, "解析结果已生成。点击「查看解析结果」可查看结论并生成优化稿。")
             : null,
           canViewReport && hasDraft && !applied
