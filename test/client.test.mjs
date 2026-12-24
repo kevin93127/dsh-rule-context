@@ -48,3 +48,22 @@ test('buildRuleExportData → parseRuleExportFile 往返一致并拒绝错误格
   assert.throws(() => __testing.parseRuleExportFile(JSON.stringify({ ...exported, format: 'other' })), /不是 dsh-rule-context/)
   assert.throws(() => __testing.parseRuleExportFile(JSON.stringify({ ...exported, version: 2 })), /不支持的导出文件版本/)
 })
+
+test('createImportCategoryDraft 创建预览新增分类并校验空名、同名与 ID 冲突', async () => {
+  const { __testing } = await loadClient()
+  const options = [
+    { id: 'c1', name: '已有分类', description: '', examples: '' },
+    { id: 'category-import-1', name: '占用的编号', description: '', examples: '' },
+  ]
+  const created = __testing.createImportCategoryDraft(
+    { name: ' 前端页面 ', description: ' 前端任务说明 ', examples: ' 例子一\n例子二 ' },
+    options,
+    [],
+  )
+  assert.equal(created.id, 'category-import-2')
+  assert.equal(created.name, '前端页面')
+  assert.equal(created.description, '前端任务说明')
+  assert.equal(created.examples, '例子一\n例子二')
+  assert.throws(() => __testing.createImportCategoryDraft({ name: '  ' }, options, []), /请填写新分类名称/)
+  assert.throws(() => __testing.createImportCategoryDraft({ name: '已有分类' }, options, []), /已有同名分类/)
+})

@@ -275,6 +275,26 @@ window.__ModuleLoader__.load({
       return data
     }
 
+    function createImportCategoryDraft(draft, categoryOptions, addedCategories) {
+      const name = String(draft?.name ?? "").trim()
+      if (!name) throw new Error("请填写新分类名称")
+      if (categoryOptions.some(category => category.name === name)) {
+        throw new Error("已有同名分类「" + name + "」，请直接选择它或换一个名称")
+      }
+      let sequence = addedCategories.length + 1
+      let id = "category-import-" + sequence
+      while (categoryOptions.some(category => category.id === id)) {
+        sequence += 1
+        id = "category-import-" + sequence
+      }
+      return {
+        id,
+        name,
+        description: String(draft?.description ?? "").trim(),
+        examples: String(draft?.examples ?? "").trim(),
+      }
+    }
+
     function RuleEditorDialog({ dialog, categories, l0Chars, busy, error, onClose, onSubmit }) {
       const editing = dialog.mode === "edit"
       const rule = dialog.rule
@@ -511,12 +531,18 @@ window.__ModuleLoader__.load({
       const projectCandidate = Boolean(dialog.projectImport)
       const [rules, setRules] = useState(() => data.rules.map(rule => ({ ...rule })))
       const [localError, setLocalError] = useState("")
+      const [addedCategories, setAddedCategories] = useState([])
+      const [newCategoryForRule, setNewCategoryForRule] = useState(null)
+      const [newCategoryName, setNewCategoryName] = useState("")
+      const [newCategoryDescription, setNewCategoryDescription] = useState("")
+      const [newCategoryExamples, setNewCategoryExamples] = useState("")
       const categoryOptions = []
       const seenCategories = new Set()
       for (const category of [
         ...(dialog.existingCategories || []),
         ...(data.categories || []),
         ...(dialog.defaultCategory ? [dialog.defaultCategory] : []),
+        ...addedCategories,
       ]) {
         if (category && typeof category.id === "string" && !seenCategories.has(category.id)) {
           seenCategories.add(category.id)
@@ -536,10 +562,46 @@ window.__ModuleLoader__.load({
             ...(level === "L1" && !rule.categoryId ? { categoryId: defaultCategoryId } : {}),
           }
         }))
+        if (level === "L0") setNewCategoryForRule(current => current === index ? null : current)
         setLocalError("")
       }
       function updateRuleCategory(index, categoryId) {
         setRules(current => current.map((rule, currentIndex) => currentIndex === index ? { ...rule, categoryId } : rule))
+        setLocalError("")
+      }
+      function resetNewCategory() {
+        setNewCategoryForRule(null)
+        setNewCategoryName("")
+        setNewCategoryDescription("")
+        setNewCategoryExamples("")
+      }
+      function chooseCategory(index, value) {
+        setLocalError("")
+        if (value === "__new__") {
+          setNewCategoryForRule(index)
+          setNewCategoryName("")
+          setNewCategoryDescription("")
+          setNewCategoryExamples("")
+          return
+        }
+        setNewCategoryForRule(null)
+        updateRuleCategory(index, value)
+      }
+      function addCategory(index) {
+        let category
+        try {
+          category = createImportCategoryDraft({
+            name: newCategoryName,
+            description: newCategoryDescription,
+            examples: newCategoryExamples,
+          }, categoryOptions, addedCategories)
+        } catch (addError) {
+          setLocalError(addError.message || String(addError))
+          return
+        }
+        setAddedCategories(current => [...current, category])
+        setRules(current => current.map((rule, currentIndex) => currentIndex === index ? { ...rule, level: "L1", categoryId: category.id } : rule))
+        resetNewCategory()
         setLocalError("")
       }
       function prepareExternalData() {
@@ -553,6 +615,7 @@ window.__ModuleLoader__.load({
           }
           usedCategories.set(category.id, category)
         }
+        for (const category of addedCategories) usedCategories.set(category.id, category)
         return {
           ...data,
           categories: [...usedCategories.values()],
@@ -631,15 +694,64 @@ window.__ModuleLoader__.load({
                           ? h("select", {
                               className: "rcx-select rcx-import-category",
                               "aria-label": "规则 " + rule.number + " 分类",
-                              value: rule.categoryId || "",
-                              onChange: event => updateRuleCategory(index, event.target.value),
+                              value: newCategoryForRule === index ? "__new__" : (rule.categoryId || ""),
+                              onChange: event => chooseCategory(index, event.target.value),
                             },
                               h("option", { value: "" }, "选择 L1 分类…"),
                               categoryOptions.map(category => h("option", { key: category.id, value: category.id }, category.name)),
+                              h("option", { value: "__new__" }, "＋ 新建分类…"),
                             )
                           : null,
                       ),
                     ),
+                    newCategoryForRule === index
+                      ? h("div", { className: "rcx-finding", role: "group", "aria-label": "新建 L1 任务分类" },
+                          h("label", { className: "rcx-field" },
+                            h("span", { className: "rcx-label" }, "新分类名称"),
+                            h(Input, {
+                              value: newCategoryName,
+                              onChange: event => { setNewCategoryName(event.target.value); setLocalError("") },
+                              placeholder: "例如：前端页面",
+                              autoFocus: true,
+                            }),
+                          ),
+                          h("label", { className: "rcx-field" },
+                            h("span", { className: "rcx-label" }, "分类说明 / 路由提示（可选）"),
+                            h("textarea", {
+                              className: "rcx-textarea",
+                              style: { minHeight: "48px" },
+                              rows: 2,
+                              value: newCategoryDescription,
+                              onChange: event => setNewCategoryDescription(event.target.value),
+                              placeholder: "说明这类任务包含什么",
+                            }),
+                          ),
+                          h("label", { className: "rcx-field" },
+                            h("span", { className: "rcx-label" }, "适用示例（可选，每行一条）"),
+                            h("textarea", {
+                              className: "rcx-textarea",
+                              style: { minHeight: "48px" },
+                              rows: 2,
+                              value: newCategoryExamples,
+                              onChange: event => setNewCategoryExamples(event.target.value),
+                              placeholder: "例如：给商品列表增加分页",
+                            }),
+                          ),
+                          h("div", { className: "rcx-actions" },
+                            h(Button, {
+                              size: "sm",
+                              variant: "primary",
+                              disabled: !newCategoryName.trim(),
+                              onClick: () => addCategory(index),
+                            }, "添加并选用"),
+                            h(Button, {
+                              size: "sm",
+                              variant: "outline",
+                              onClick: () => { resetNewCategory(); setLocalError("") },
+                            }, "取消"),
+                          ),
+                        )
+                      : null,
                     recommendation
                       ? h("p", { className: "rcx-import-reason" },
                           "自动推荐：" + recommendation.level + " · " + recommendation.reason
@@ -1425,7 +1537,7 @@ window.__ModuleLoader__.load({
     const inject = ["slots", "uiWorkspace"]
     exports.apply = apply
     exports.inject = inject
-    exports.__testing = { findRuleReferences, buildRuleExportData, parseRuleExportFile }
+    exports.__testing = { findRuleReferences, buildRuleExportData, parseRuleExportFile, createImportCategoryDraft }
     return module.exports
   },
 })
