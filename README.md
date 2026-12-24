@@ -1,6 +1,6 @@
 # dsh-rule-context
 
-为 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) 提供用户级与项目级规则管理的插件：把每次会话都必须遵守的 **L0 规则底座**与按任务类型加载的 **L1 任务分类规则**分开，避免把所有规则一次性注入上下文；并支持规则管理、历史版本、项目级候选导入与一键解析。
+为 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) 提供用户级与项目级规则管理的插件：把每次会话都必须遵守的 **L0 规则底座**与按任务类型加载的 **L1 任务分类规则**分开，避免把所有规则一次性注入上下文；并支持规则管理、历史版本、项目级候选导入、每轮路由与 skill 目录核验门禁、规则确认/执行门禁、规则强化解析与一键解析。
 
 ## 功能
 
@@ -16,8 +16,11 @@
 - **底座文件一致性**：启动时若发现 `AGENTS.md` 被外部手工修改，会先备份外部文本到 `rules/backup/`，再按 `rules.json` 重建。
 - **加载审计与去重**：同一会话对同一 revision 已加载的分类不会重复返回正文，日志写入 `rules/load-log.jsonl`；上下文被压缩后可用 `force: true` 重新加载。
 - **路由示例与评测集**：分类可填「适用示例」，会进入底座路由与 L1 加载文本；`docs/routing-eval.json` 提供 28 条中文路由评测用例。
+- **通用路由检查与执行门禁**：每条新用户消息后，先用 `rule_context_load` 完成本轮分类路由（无适用分类传 `categories: []`）；路由完成前及带门禁规则尚未取得用户确认前，写入类工具与常见构建/测试命令会被 `tools/pre-execute` 拒绝。
+- **skill 目录逐项核验门禁**：插件从会话的 `skill-catalog` 消息读取当前可见 skill（不硬编码名字）；每条新用户消息后，先用 `skill` 工具加载命中项，再用 `rule_context_skill_review` 提交覆盖全部可见 skill 名称的 `reviewed` 与已加载的 `selected`（没有命中传空数组）。未完成核验前同样拒绝写入类工具。
 - **搜索、预算与预览**：设置页可按标题/正文/分类搜索；L0 页显示字数与 12000 字建议预算；编辑规则时显示增删行预览。
 - **一键解析**：设置页点击「一键解析」会新建一个本地 DSH 分析会话，对当前范围的规则做只读分析，并提交结构化的重复、冲突、冗余、分类与路由问题报告；同时展示本地快检结果。解析结果默认折叠，可展开查看；并提供「查看解析会话」入口。点击「按解析结果生成优化稿」后，原解析会话用 `rule_context_analysis_draft_submit` 提交结构化优化稿；请求生成后按钮会禁用并显示已请求时间，同一报告重复请求不会重复排队。优化稿以预览确认的方式应用：点击「一键应用」先查看每条改动及正文差异，确认后才一次性写入规则、递增 revision 并记入历史版本。一键解析只对已按 L0/L1 结构化的范围开放：空规则库或初始化尚未完成时会禁用按钮并提示先导入或初始化，服务端也会返回 409（`RULE_CONTEXT_NOT_STRUCTURED`）。
+- **一键解析的规则强化维度**：报告包含通用的 `robustness`（规则强化 / 可遵守性）类别，检查模糊条件、无边界例外、授权/停止/确认条件缺失等问题，并可在优化稿中建议补充 `guard` 执行门禁；仍经用户预览确认后应用。
 - **会话内受控写规则**：`rule_context_edit` 可在会话中按 `expectedRevision` 批量修改规则（如应用解析优化稿），一次提交只递增一次 revision 并写入历史版本。
 - 本插件不再需要原先每 8 回合重申整份规则的 `rule-reminder`；`rules/load-log.jsonl` 会记录按需加载历史。
 
@@ -83,11 +86,22 @@ dsh plugin --profile <profile> add dsh-rule-context
 | `$DSH_HOME/rules/analysis.json` | 用户全局规则最近一次一键解析的快照、状态与报告 |
 | `$DSH_HOME/rules/projects/<hash>.analysis.json` | 对应工作区项目级规则最近一次一键解析的快照、状态与报告 |
 | `$DSH_HOME/rules/load-log.jsonl` | `rule_context_load` 的会话加载审计日志（JSONL） |
+| `$DSH_HOME/rules/guard-log.jsonl` | 路由门禁、规则门禁拦截与用户确认的审计日志（JSONL） |
 | `$DSH_HOME/rules/backup/` | 旧规则、外部改动 AGENTS.md 的备份 |
 
 ## 路由准入
 
 `/api/rule-context` 路由在进入业务处理前，先调用 `ctx.connection.admit(req)`，使用 DSH 宿主的 Host/Origin 围栏与浏览器认证；返回 `rejection` 的请求按其状态码（401/403/503）拒绝，不会读写规则数据。
+
+## 路由检查与执行门禁
+
+- 每收到新用户消息，插件在 `agent/pre-step` 注入一次**不依赖分类名的通用路由提醒**：按当前 L0 的「任务分类路由」调用 `rule_context_load`；确实没有适用 L1 时调用 `rule_context_load({ "categories": [] })` 记录空路由。
+- 在完成本轮路由前，`tools/pre-execute` 会拦截 `edit`、`apply_patch`、`write`、`rule_context_edit` 与常见构建/测试命令（如 `dotnet build`、`npm test`、`pnpm build`）；只读工具不受影响。
+- 插件也会捕获宿主发来的 `skill-catalog` 消息，把当前可见 skill 名称存入本轮状态；完成路由后还须调用 `rule_context_skill_review` 提交 `reviewed`（必须覆盖全部可见 skill 名称）与 `selected`（必须是已通过 `skill` 工具成功加载的子集，可以为空）。这条规则只依赖宿主实际提供的目录，不预设任何 skill 名。
+- 纯继续/确认消息（如「继续」「好的，继续」「continue」，整句匹配且不带新任务内容）会继承上一轮的路由、skill 核验与确认状态，不重新注入提醒；带新内容的「继续，但把菜单也补上」仍照常重置并重新核验。
+- 一次写入前若有多个前置条件未满足，`tools/pre-execute` 会在同一条拒绝里列出全部未满足项；条件满足后的同一轮后续调用不会再被同一门禁拦截。
+- 规则编辑页可勾选可选的「执行门禁」：`guard.confirmBefore` 支持 `edit`、`build`。当该规则被加载后，本轮未通过 `ask_user_question` 得到用户回答前，对应操作会被拦截。它适用于任意分类和规则，不预设分类名或关键词；没有标记的规则不会触发确认拦截。
+- 拦截与确认写入 `guard-log.jsonl`。门禁只拦常用编辑工具与常见构建/测试命令，不是操作系统级强制安全边界。
 
 ## 给主代理的使用方式
 
@@ -99,6 +113,8 @@ dsh plugin --profile <profile> add dsh-rule-context
    ```
 
 3. 调用 `rule_context_load`。没有命中分类时只遵守 L0 底座，不要一次加载全部 L1。
+   每条新用户消息后都应重新按本轮任务路由一次；确认没有适用 L1 时传 `categories: []`。未完成本轮路由前，写入类与构建/测试工具会被拦截。
+   同时逐项核对当前可见 skill：命中项先调用 `skill` 加载，再调用 `rule_context_skill_review` 提交 `reviewed`（覆盖全部可见名称）与 `selected`（已加载的命中项，可为空）。未完成 skill 核验前，写入类工具同样会被拦截。
 4. 同一会话已加载同一 revision 的分类时，工具会返回提示而不重复正文；上下文被压缩需要重新注入时调用：
 
    ```json

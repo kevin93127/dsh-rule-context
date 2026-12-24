@@ -1,7 +1,7 @@
 {
   "name": "dsh-rule-context",
-  "version": "1.5.1",
-  "description": "为 DeepSeek Harness 提供用户级与项目级规则的 L0/L1 分级管理、按需加载与一键只读解析：每次会话自动加载 L0 规则底座，L1 规则按任务分类加载，并可生成结构化优化建议。",
+  "version": "1.6.0",
+  "description": "为 DeepSeek Harness 提供用户级与项目级规则的 L0/L1 分级管理、按需加载、执行门禁与一键解析：每次会话自动加载 L0 规则底座，L1 规则按任务分类加载；支持每轮路由与 skill 目录核验、可选的规则确认/执行门禁、规则强化解析与结构化优化建议。",
   "icon": "icon.svg",
   "license": "MIT",
   "author": "kevin93127",

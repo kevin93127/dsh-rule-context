@@ -187,6 +187,7 @@ window.__ModuleLoader__.load({
       conflict: "冲突",
       redundant: "冗余 / 非必要细节",
       routing: "分类与路由",
+      robustness: "规则强化 / 可遵守性",
       other: "其他",
     }
 
@@ -199,12 +200,17 @@ window.__ModuleLoader__.load({
         ? (rule.number != null ? rule.number + ". " + rule.title : String(rule.title || rule.id))
         : (change?.title || change?.id || "未知规则")
       const categoryName = category ? category.name : (change?.name || change?.id || "未知分类")
+      const guardSummary = change && Object.prototype.hasOwnProperty.call(change, "guard")
+        ? (change.guard && Array.isArray(change.guard.confirmBefore) && change.guard.confirmBefore.length > 0
+            ? "（执行门禁：" + change.guard.confirmBefore.join(" / ") + "）"
+            : "（清除执行门禁）")
+        : ""
       switch (change?.action) {
         case "category.add": return "新增任务分类「" + (change.name || "") + "」"
         case "category.update": return "编辑任务分类「" + categoryName + "」"
         case "category.delete": return "删除任务分类「" + categoryName + "」及其 L1 规则"
-        case "rule.add": return "新增 " + (change.level || "L0") + " 规则「" + (change.title || "") + "」"
-        case "rule.update": return "编辑规则「" + ruleName + "」"
+        case "rule.add": return "新增 " + (change.level || "L0") + " 规则「" + (change.title || "") + "」" + guardSummary
+        case "rule.update": return "编辑规则「" + ruleName + "」" + guardSummary
         case "rule.delete": return "删除规则「" + ruleName + "」"
         case "rule.move": return "移动规则「" + ruleName + "」到 " + (change.level || "?")
           + (change.level === "L1" && change.categoryId ? "（" + (categories.find(item => item.id === change.categoryId)?.name || change.categoryId) + "）" : "")
@@ -300,6 +306,7 @@ window.__ModuleLoader__.load({
       const rule = dialog.rule
       const [title, setTitle] = useState(editing ? rule.title : "")
       const [content, setContent] = useState(editing ? rule.content : "")
+      const [guardActions, setGuardActions] = useState(() => editing && Array.isArray(rule?.guard?.confirmBefore) ? rule.guard.confirmBefore : [])
       const [localError, setLocalError] = useState("")
       const category = categories.find(cat => cat.id === dialog.categoryId)
       const levelName = dialog.level === "L0" ? "L0 规则底座" : "L1 任务分类规则"
@@ -311,11 +318,12 @@ window.__ModuleLoader__.load({
       function submit() {
         const nextTitle = title.trim()
         const nextContent = content.replaceAll("\r\n", "\n").trim()
+        const guard = guardActions.length > 0 ? { confirmBefore: guardActions } : null
         if (!nextTitle) { setLocalError("请填写规则标题"); return }
         if (!nextContent) { setLocalError("请填写规则正文"); return }
         setLocalError("")
         if (editing) {
-          onSubmit({ action: "rule.update", id: rule.id, title: nextTitle, content: nextContent })
+          onSubmit({ action: "rule.update", id: rule.id, title: nextTitle, content: nextContent, guard })
         } else {
           onSubmit({
             action: "rule.add",
@@ -323,8 +331,14 @@ window.__ModuleLoader__.load({
             categoryId: dialog.level === "L1" ? dialog.categoryId : null,
             title: nextTitle,
             content: nextContent,
+            guard,
           })
         }
+      }
+
+      function toggleGuardAction(action) {
+        setGuardActions(current => current.includes(action) ? current.filter(item => item !== action) : [...current, action])
+        setLocalError("")
       }
 
       const footer = [
@@ -365,6 +379,26 @@ window.__ModuleLoader__.load({
             }),
           ),
           h("p", { className: "rcx-help" }, "正文会原样出现在规则上下文中。"),
+          h("div", { className: "rcx-field" },
+            h("span", { className: "rcx-label" }, "执行门禁（可选）"),
+            h("label", { className: "rcx-candidate" },
+              h("input", {
+                type: "checkbox",
+                checked: guardActions.includes("edit"),
+                onChange: () => toggleGuardAction("edit"),
+              }),
+              h("span", null, "修改代码前必须取得用户确认（edit / apply_patch / write）"),
+            ),
+            h("label", { className: "rcx-candidate" },
+              h("input", {
+                type: "checkbox",
+                checked: guardActions.includes("build"),
+                onChange: () => toggleGuardAction("build"),
+              }),
+              h("span", null, "运行构建 / 测试前必须取得用户确认"),
+            ),
+            h("p", { className: "rcx-help" }, "仅当本规则被加载时生效；本轮通过 ask_user_question 取得用户回答后放行。"),
+          ),
           dialog.level === "L0"
             ? h("p", { className: "rcx-help" + (nextL0Chars > L0_BUDGET ? " rcx-budget-over" : "") },
                 "保存后 L0 规则约 " + nextL0Chars + " 字，建议上限 " + L0_BUDGET + " 字。"
@@ -1215,6 +1249,7 @@ window.__ModuleLoader__.load({
             },
               h("span", { className: "rcx-num" }, String(rule.number) + "."),
               h("span", { className: "rcx-rule-title" }, rule.title),
+              rule.guard?.confirmBefore?.length ? h("span", { className: "rcx-tag" }, "门禁 " + rule.guard.confirmBefore.join(" / ")) : null,
               h("span", { className: "rcx-chevron" }, isOpen ? "收起" : "展开"),
             ),
             h("div", { className: "rcx-rule-actions" }, actions),

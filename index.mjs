@@ -19,7 +19,7 @@ const HISTORY_LIMIT = 30
 const INIT_TIMEOUT_MS = 10 * 60 * 1000
 const ANALYSIS_TIMEOUT_MS = 15 * 60 * 1000
 const L0_BUDGET = 12000
-const ANALYSIS_KINDS = new Set(['duplicate', 'conflict', 'redundant', 'routing', 'other'])
+const ANALYSIS_KINDS = new Set(['duplicate', 'conflict', 'redundant', 'routing', 'robustness', 'other'])
 const GENERATED_NOTICE = '<!-- 本文件由 DSH 规则管理插件（rule-context）依据 rules/rules.json 自动生成；请勿手工编辑，改动会被下次保存覆盖。 -->'
 const LEGACY_RULE_TITLE = '原有规则（自动导入）'
 let hostContext = null
@@ -28,10 +28,15 @@ const loadedBySession = new Map()
 const projectInjected = new WeakMap()
 const draftRequestsInFlight = new Set()
 let loadLogWrite = Promise.resolve()
+const routeGuards = new Map()
+let guardLogWrite = Promise.resolve()
 const scopeStorage = new AsyncLocalStorage()
 const GLOBAL_SCOPE = Object.freeze({ kind: 'global' })
 const INSTRUCTION_FILES = new Set(['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 'CLAUDE.local.md'])
 const SKIPPED_DIRECTORIES = new Set(['.git', 'node_modules', '.venv', 'venv', 'dist', 'build', '.next', 'out', 'coverage', 'target', 'obj', 'bin'])
+const RULE_GUARD_ACTIONS = new Set(['edit', 'build'])
+const RULE_GUARD_EDIT_TOOLS = new Set(['edit', 'apply_patch', 'write', 'rule_context_edit'])
+const BUILD_OR_TEST_COMMAND = /(?:^|[\s;&|])(?:dotnet\s+(?:build|test|publish)|msbuild\b|npm\s+(?:run\s+)?(?:build|test)|pnpm\s+(?:run\s+)?(?:build|test)|yarn\s+(?:run\s+)?(?:build|test)|bun\s+(?:run\s+)?(?:build|test)|npx\s+(?:tsc|vue-tsc|vite\s+build|jest|vitest)|tsc\b|vue-tsc\b|vite\s+build|jest\b|vitest\b|pytest\b|go\s+(?:build|test)|cargo\s+(?:build|test)|mvn\s+(?:test|package|verify)|gradlew?\s+(?:build|test)|make(?:\s|$))/i
 
 function dshHome() {
   return process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
@@ -60,6 +65,7 @@ function projectPaths(workspacePath) {
     history: join(directory, `${key}.history.json`),
     analysis: join(directory, `${key}.analysis.json`),
     loadLog: join(dshHome(), 'rules', 'load-log.jsonl'),
+    guardLog: join(dshHome(), 'rules', 'guard-log.jsonl'),
     key,
   }
 }
@@ -74,6 +80,7 @@ function rulePaths() {
     history: join(home, 'rules', 'history.json'),
     analysis: join(home, 'rules', 'analysis.json'),
     loadLog: join(home, 'rules', 'load-log.jsonl'),
+    guardLog: join(home, 'rules', 'guard-log.jsonl'),
   }
 }
 
@@ -172,6 +179,152 @@ export function loadRulesText(doc, categoryIds) {
   return lines.join('\n')
 }
 
+function routeAgentKey(agent) {
+  return agent?.id ?? agent?.session?.id ?? null
+}
+
+function routeStateFor(agent) {
+  const key = routeAgentKey(agent)
+  if (key === null) return null
+  let state = routeGuards.get(key)
+  if (!state) {
+    state = {
+      turn: null, routed: false, confirmed: false, needsEdit: false, needsBuild: false,
+      availableSkills: [], skillReviewed: false, skillSelection: [], loadedSkills: new Set(),
+    }
+    routeGuards.set(key, state)
+  }
+  return state
+}
+
+function userMessageTextFromBatch(messages) {
+  if (!Array.isArray(messages)) return ''
+  return messages
+    .filter(message => message?.role === 'user' && (message.source === undefined || message.source?.kind === 'user'))
+    .map(message => {
+      if (typeof message.content === 'string') return message.content
+      if (!Array.isArray(message.content)) return typeof message.text === 'string' ? message.text : ''
+      return message.content.map(block => block?.type === 'text' ? String(block.text ?? '') : '').join('\n')
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
+export function isContinuationMessage(text) {
+  let normalized = String(text ?? '').trim().toLowerCase()
+    .replace(/\s+/g, '')
+    .replace(/[\p{P}\p{S}]+/gu, '')
+    .replace(/(?:谢谢你|谢谢|谢了|辛苦了|麻烦了)$/u, '')
+  if (normalized === '') return false
+  if (/^(?:好的?|嗯+|可以|行|ok|okay|是|对的|明白了|收到|知道|继续|继续吧|请继续|请继续吧|请接着|接着做|继续做|继续执行|继续完成|继续处理|继续改|继续修改|goon|continue|proceed|resume|keepgoing)$/.test(normalized)) return true
+  return /^(?:好的?|嗯+|可以|行|ok|okay)(?:请)?(?:继续|继续吧|继续做|继续执行|接着做|goon|continue|proceed|resume)$/.test(normalized)
+}
+
+function isContinuationOnlyMessageBatch(messages) {
+  const texts = []
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.role !== 'user' || (message.source !== undefined && message.source?.kind !== 'user')) continue
+    if (typeof message.content === 'string') { texts.push(message.content); continue }
+    if (!Array.isArray(message.content)) return false
+    for (const block of message.content) {
+      if (block?.type !== 'text') return false
+      texts.push(String(block.text ?? ''))
+    }
+  }
+  return texts.length > 0 && isContinuationMessage(texts.join('\n'))
+}
+
+function skillCatalogNamesFromMessages(messages) {
+  let names = null
+  for (const message of Array.isArray(messages) ? messages : []) {
+    if (message?.source?.kind !== 'skill-catalog') continue
+    const entries = Array.isArray(message.source.entries) ? message.source.entries : []
+    names = [...new Set(entries.map(item => typeof item === 'string' ? item : item?.name).filter(name => typeof name === 'string' && name.trim() !== ''))]
+  }
+  return names
+}
+
+function routeReminderText(availableSkills = []) {
+  const lines = [
+    '<system-reminder>',
+    'rule-context 路由检查：收到新的用户消息。请重新对照当前 L0 底座里的任务分类路由，判断本轮适用分类。',
+    '在任何写入类工具调用前，必须先调用 rule_context_load 加载命中分类；如果确实没有适用 L1，请调用 rule_context_load({ "categories": [] }) 明确记录空路由。',
+    '不要只沿用上一轮已加载的分类；上下文被压缩时需要重新检查。',
+  ]
+  if (availableSkills.length > 0) {
+    lines.push(
+      `同时请逐项核对当前会话可见的 ${availableSkills.length} 个 skill：命中项先调用 skill 工具加载，再用 rule_context_skill_review 报备 reviewed（必须覆盖全部可见 skill 名称）与 selected（已加载的命中项，可为空数组）。`,
+      '写入类工具在 skill 核验完成前同样会被拦截；任务范围发生变化时重新核对并再次调用 rule_context_skill_review。',
+    )
+  }
+  lines.push('</system-reminder>')
+  return lines.join('\n')
+}
+
+function routeReminderMessage(availableSkills = []) {
+  const text = routeReminderText(availableSkills)
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'rule-context', form: 'snapshot', sections: [{ name: 'rule-context 路由检查', text }] },
+  }
+}
+
+/** 只依赖工具名与命令文本的门禁分类，不依赖任何分类 id 或业务关键词。 */
+export function isBuildOrTestCommand(command) {
+  return BUILD_OR_TEST_COMMAND.test(String(command ?? ''))
+}
+
+function guardedToolAction(exec) {
+  if (!exec || exec.agent === undefined) return null
+  if (RULE_GUARD_EDIT_TOOLS.has(exec.name)) return 'edit'
+  if (exec.name === 'bash' && isBuildOrTestCommand(exec.arguments?.command)) return 'build'
+  return null
+}
+
+function applyLoadedGuardRequirements(agent, doc, loadedCategoryIds) {
+  const state = routeStateFor(agent)
+  if (!state || !Array.isArray(doc?.rules)) return
+  const selected = new Set(loadedCategoryIds)
+  let acquired = false
+  for (const rule of doc.rules) {
+    const applicable = rule?.level === 'L0' || (rule?.level === 'L1' && selected.has(rule.categoryId))
+    if (!applicable || !Array.isArray(rule?.guard?.confirmBefore)) continue
+    for (const action of rule.guard.confirmBefore) {
+      if (action === 'edit' && !state.needsEdit) { state.needsEdit = true; acquired = true }
+      if (action === 'build' && !state.needsBuild) { state.needsBuild = true; acquired = true }
+    }
+  }
+  if (acquired) state.confirmed = false
+}
+
+function markRouteUsed(agent, doc, loadedCategoryIds) {
+  const state = routeStateFor(agent)
+  if (!state) return
+  state.routed = true
+  applyLoadedGuardRequirements(agent, doc, loadedCategoryIds)
+}
+
+async function recordGuardEvent(agent, event, detail = {}) {
+  const state = routeAgentKey(agent) === null ? null : routeGuards.get(routeAgentKey(agent))
+  const entry = {
+    at: new Date().toISOString(),
+    agentId: routeAgentKey(agent),
+    event,
+    turn: state?.turn ?? null,
+    ...detail,
+  }
+  const logPath = rulePaths().guardLog
+  guardLogWrite = guardLogWrite
+    .then(async () => {
+      await mkdir(dirname(logPath), { recursive: true })
+      await appendFile(logPath, JSON.stringify(entry) + '\n', 'utf8')
+    })
+    .catch(error => hostContext?.logger?.warn?.(`rule-context: 写门禁日志失败：${error?.message ?? error}`))
+  await guardLogWrite
+}
+
 function fail(message, status = 400, code = null) {
   const error = new Error(message)
   error.status = status
@@ -190,6 +343,17 @@ function cleanOptional(value, label) {
   if (value === undefined || value === null) return ''
   if (typeof value !== 'string') fail(`${label}必须是文本`)
   return value.replaceAll('\r\n', '\n').trim()
+}
+
+function normalizeRuleGuard(value, label = 'guard') {
+  if (value === undefined || value === null) return null
+  if (!isRecord(value) || !Array.isArray(value.confirmBefore)) fail(`${label} 必须是包含 confirmBefore 字符串数组的对象`)
+  const confirmBefore = []
+  for (const item of value.confirmBefore) {
+    if (!RULE_GUARD_ACTIONS.has(item)) fail(`${label}.confirmBefore 只支持 edit、build`)
+    if (!confirmBefore.includes(item)) confirmBefore.push(item)
+  }
+  return confirmBefore.length > 0 ? { confirmBefore } : null
 }
 
 function findRuleIndex(doc, id) {
@@ -248,7 +412,8 @@ export function applyAction(doc, action) {
       const number = Number.isInteger(next.nextNumber)
         ? next.nextNumber
         : Math.max(0, ...next.rules.map(rule => Number(rule.number) || 0)) + 1
-      next.rules.push({
+      const guard = normalizeRuleGuard(action.guard)
+      const rule = {
         id: `rule-${randomUUID()}`,
         number,
         title,
@@ -257,7 +422,9 @@ export function applyAction(doc, action) {
         categoryId,
         createdAt: now,
         updatedAt: now,
-      })
+      }
+      if (guard) rule.guard = guard
+      next.rules.push(rule)
       next.nextNumber = number + 1
       break
     }
@@ -265,6 +432,11 @@ export function applyAction(doc, action) {
       const index = findRuleIndex(next, action.id)
       next.rules[index].title = cleanRequired(action.title, '规则标题')
       next.rules[index].content = cleanRequired(action.content, '规则内容')
+      if (Object.prototype.hasOwnProperty.call(action, 'guard')) {
+        const guard = normalizeRuleGuard(action.guard)
+        if (guard) next.rules[index].guard = guard
+        else delete next.rules[index].guard
+      }
       next.rules[index].updatedAt = now
       break
     }
@@ -1369,6 +1541,10 @@ export function normalizeRuleImport(payload) {
     if (typeof item.createdAt === 'string') rule.createdAt = item.createdAt
     if (typeof item.updatedAt === 'string') rule.updatedAt = item.updatedAt
     if (typeof item.sourceFile === 'string') rule.sourceFile = item.sourceFile
+    if (item.guard !== undefined) {
+      const guard = normalizeRuleGuard(item.guard, `rules[${index}].guard`)
+      if (guard) rule.guard = guard
+    }
     return rule
   })
 
@@ -1443,11 +1619,13 @@ function buildAnalysisPrompt(state) {
     '- conflict：规则之间互相矛盾；',
     '- redundant：冗余、不必要的细节，或可以合并、精炼的规则；',
     '- routing：分类、分级或路由问题（放错 L0/L1、分类描述不清、缺少适用示例等）；',
+    '- robustness：规则可遵守性不足（条件或例外含糊、授权边界不清、缺少停止/确认/验证条件、把必须动作写成建议等）。这是通用规则强化维度，不要按某个固定业务场景或分类 id 预设；',
     '- other：其他影响规则质量的问题。',
     '',
     '要求：',
     '- 只读分析。不要修改任何文件，不要调用规则管理 API，也不要自动应用任何改动。',
     '- 每条 finding 必须至少引用一条真实 rule id，并提供原文 evidence 和可执行的 suggestion。',
+    '- robustness 的 suggestion 应指出如何把原文改为明确、可判定的规则；如果适合加结构化执行门禁，可在优化稿中给 rule.update 提供可选的 guard: {"confirmBefore":["edit","build"]}（可用值仅 edit、build），并在 reason 中说明。不要只针对某一次事故写死规则内容。',
     '- 没有把握的内容写入 uncertainties；不要编造。没有发现问题时 findings 可为空数组。',
     '',
     '完成后必须调用工具 rule_context_analysis_submit，参数结构：',
@@ -1529,7 +1707,7 @@ export function normalizeAnalysisReport(state, payload) {
   const findings = payload.findings.map((item, index) => {
     if (!isRecord(item)) fail(`findings[${index}] 必须是对象`)
     const kind = String(item.kind ?? '')
-    if (!ANALYSIS_KINDS.has(kind)) fail(`findings[${index}].kind 必须是 duplicate、conflict、redundant、routing、other 之一`)
+    if (!ANALYSIS_KINDS.has(kind)) fail(`findings[${index}].kind 必须是 ${[...ANALYSIS_KINDS].join('、')} 之一`)
     if (!Array.isArray(item.ruleIds) || item.ruleIds.length === 0) fail(`findings[${index}] 至少需要引用一条规则 id`)
     const ruleIds = [...new Set(item.ruleIds.map(id => String(id)))]
     if (ruleIds.some(id => !knownIds.has(id))) fail(`findings[${index}] 引用了本次快照中不存在的规则 id`)
@@ -1691,6 +1869,13 @@ export function createAnalysisDraftSubmitTool() {
               content: { type: 'string' },
               level: { type: 'string', enum: ['L0', 'L1'] },
               categoryId: { type: 'string' },
+              guard: {
+                type: 'object',
+                properties: {
+                  confirmBefore: { type: 'array', items: { type: 'string', enum: ['edit', 'build'] } },
+                },
+                required: ['confirmBefore'],
+              },
               reason: { type: 'string' },
             },
             required: ['action'],
@@ -1735,6 +1920,7 @@ async function requestAnalysisDraft(ctx, doc) {
     '请在对话中给出：按 finding 逐条说明的修改理由、需要修改的规则（用规则编号和标题标识）、以及完整的优化后规则正文。',
     '同时调用 rule_context_analysis_draft_submit：{"analysisId":"' + state.id + '","summary":"优化稿的简短说明","changes":[{"action":"rule.update","id":"rule-...","title":"...","content":"...","reason":"..."}]}。',
     'changes 支持与设置页相同的 action：rule.update / rule.move / rule.delete / rule.add / category.add / category.update / category.delete；每条可带 reason。只能引用快照中真实存在的 id，不得编造 id。',
+    '对于 robustness finding：在不改变原意的前提下，把模糊条件、例外边界、确认/停止条件写清；如适合，可同时给 rule.update/rule.add 增加 guard: {"confirmBefore":["edit","build"]} 来表达执行门禁。不要针对某个局部事故硬编码规则，保持通用可复用。',
     '没有可安全应用的改动时请不要调用该工具，只用文字说明。',
   ].join('\n')
   draftRequestsInFlight.add(state.id)
@@ -2166,16 +2352,15 @@ async function handleRequestScoped(ctx, req, res) {
 export function createLoadTool() {
   return {
     name: 'rule_context_load',
-    description: '按任务分类按需加载 L1 规则（默认用户全局级；传 scope: "project" 时按当前会话工作目录加载所属工作区的项目级规则）。先阅读已注入底座的「任务分类路由（L1）」，将命中的分类 id 传入 categories；可一次传多个相关分类。L0 底座已自动加载，不要用它读取 L0。',
+    description: '按任务分类按需加载 L1 规则（默认用户全局级；传 scope: "project" 时按当前会话工作目录加载所属工作区的项目级规则）。先阅读已注入底座的「任务分类路由（L1）」，将命中的分类 id 传入 categories；可一次传多个相关分类。每条新用户消息后都要根据本轮任务重新调用；确实没有适用 L1 时传 categories: [] 记录空路由。L0 底座已自动加载，不要用它读取 L0。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       properties: {
         categories: {
           type: 'array',
-          minItems: 1,
           items: { type: 'string' },
-          description: 'AGENTS.md 路由中列出的任务分类 id；例如 ["code-change", "frontend"]。',
+          description: 'AGENTS.md 路由中列出的任务分类 id；例如 ["code-change", "frontend"]；没有适用分类时传 []。',
         },
         force: {
           type: 'boolean',
@@ -2215,6 +2400,7 @@ export function createLoadTool() {
         const validIds = new Set((doc.categories ?? []).map(cat => cat.id))
         const valid = requested.filter(id => validIds.has(id))
         const invalid = requested.filter(id => !validIds.has(id))
+        markRouteUsed(exec?.agent, doc, valid)
         const force = args?.force === true
         const revision = Number.isFinite(doc.revision) ? doc.revision : 0
         const previous = cacheKey ? loadedBySession.get(cacheKey) : null
@@ -2303,6 +2489,50 @@ export function createRuleEditTool() {
   }
 }
 
+export function createSkillReviewTool() {
+  return {
+    name: 'rule_context_skill_review',
+    description: '记录本轮对当前会话可见 skill 目录的逐项触发判定。reviewed 必须覆盖全部可见 skill 名称，selected 是其中已命中的项；selected 中的 skill 必须已用 skill 工具成功加载。没有适用 skill 时 selected 传 []。每条新用户消息后写入类工具调用前需完成一次。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        reviewed: { type: 'array', items: { type: 'string' }, description: '已逐项核对的所有当前可见 skill 名称。' },
+        selected: { type: 'array', items: { type: 'string' }, description: '命中且已用 skill 工具加载的 skill 名称，可为空数组。' },
+        summary: { type: 'string', description: '可选的触发判定简述。' },
+      },
+      required: ['reviewed', 'selected'],
+    },
+    output: {
+      schema: { type: 'string' },
+      render(_args, value) {
+        return [{ type: 'text', text: String(value ?? '') }]
+      },
+    },
+    async execute(args, exec) {
+      const agent = exec?.agent
+      const state = routeStateFor(agent)
+      if (!state) fail('无法定位当前会话的技能核验状态')
+      const available = Array.isArray(state.availableSkills) ? state.availableSkills : []
+      if (!Array.isArray(args?.reviewed) || !Array.isArray(args?.selected)) fail('reviewed 和 selected 都必须是字符串数组')
+      const reviewed = [...new Set(args.reviewed.map(name => String(name).trim()).filter(Boolean))]
+      const selected = [...new Set(args.selected.map(name => String(name).trim()).filter(Boolean))]
+      const missing = available.filter(name => !reviewed.includes(name))
+      const unknown = reviewed.filter(name => !available.includes(name))
+      if (missing.length > 0) fail(`技能逐项核对不完整，缺少：${missing.join('、')}。reviewed 必须覆盖当前会话的全部可见 skill 名称`)
+      if (unknown.length > 0) fail(`reviewed 包含当前会话不存在的 skill：${unknown.join('、')}`)
+      const notReviewed = selected.filter(name => !reviewed.includes(name))
+      if (notReviewed.length > 0) fail(`selected 不在 reviewed 中：${notReviewed.join('、')}`)
+      const notLoaded = selected.filter(name => !state.loadedSkills.has(name))
+      if (notLoaded.length > 0) fail(`选中的 skill 尚未成功加载，请先调用 skill：${notLoaded.join('、')}`)
+      state.skillReviewed = true
+      state.skillSelection = selected
+      await recordGuardEvent(agent, 'skill-review', { reviewedCount: reviewed.length, selected })
+      return `技能触发检查已记录：已逐项核对 ${reviewed.length} 个 skill，选择 ${selected.length} 个。`
+    },
+  }
+}
+
 export function apply(ctx) {
   hostContext = ctx
   ctx.logger?.info?.('rule-context: L0 底座 + L1 按需规则加载')
@@ -2316,28 +2546,117 @@ export function apply(ctx) {
   ctx.tools.register(createAnalysisSubmitTool())
   ctx.tools.register(createAnalysisDraftSubmitTool())
   ctx.tools.register(createRuleEditTool())
-  ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
+  ctx.tools.register(createSkillReviewTool())
+  ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages }, next) => {
     const decision = await next()
     if (decision.kind === 'reject' || signal?.aborted) return decision
-    if (step !== 1 || turn <= 0) return decision
-    const session = agent?.session
-    const cwd = session?.header?.cwd
-    if (!cwd || projectInjected.get(session) === turn) return decision
+    const extraMessages = []
     try {
-      const scope = await resolveProjectScope(cwd, ctx)
-      if (!scope) return decision
-      const doc = await scopeStorage.run(scope, () => readStore())
-      if (!doc.rules?.length && !doc.categories?.length) return decision
-      projectInjected.set(session, turn)
-      return {
-        ...decision,
-        messages: [...decision.messages, projectUserMessage(projectReminderText(doc, scope))],
+      const catalogNames = skillCatalogNamesFromMessages(messages)
+      if (catalogNames !== null) {
+        const catalogState = routeStateFor(agent)
+        if (catalogState) {
+          const changed = catalogState.availableSkills.length !== catalogNames.length
+            || catalogNames.some(name => !catalogState.availableSkills.includes(name))
+          catalogState.availableSkills = catalogNames
+          if (changed) catalogState.skillReviewed = false
+        }
+      }
+      const userText = userMessageTextFromBatch(messages)
+      if (userText.trim() !== '') {
+        const state = routeStateFor(agent)
+        const continuation = Boolean(state) && state.turn !== null && isContinuationOnlyMessageBatch(messages)
+        if (state) {
+          state.turn = turn
+          if (!continuation) {
+            state.routed = false
+            state.confirmed = false
+            state.skillReviewed = false
+            state.skillSelection = []
+          }
+          if (continuation) await recordGuardEvent(agent, 'continuation-reuse', {})
+        }
+        if (!continuation) extraMessages.push(routeReminderMessage(state?.availableSkills ?? []))
       }
     } catch (error) {
-      ctx.logger?.warn?.(`rule-context: 注入项目级规则失败：${error?.message ?? error}`)
-      return decision
+      ctx.logger?.warn?.(`rule-context: 记录本轮路由状态失败：${error?.message ?? error}`)
     }
+    if (step === 1 && turn > 0) {
+      const session = agent?.session
+      const cwd = session?.header?.cwd
+      if (cwd && projectInjected.get(session) !== turn) {
+        try {
+          const scope = await resolveProjectScope(cwd, ctx)
+          if (scope) {
+            const doc = await scopeStorage.run(scope, () => readStore())
+            if (doc.rules?.length || doc.categories?.length) {
+              projectInjected.set(session, turn)
+              extraMessages.push(projectUserMessage(projectReminderText(doc, scope)))
+            }
+          }
+        } catch (error) {
+          ctx.logger?.warn?.(`rule-context: 注入项目级规则失败：${error?.message ?? error}`)
+        }
+      }
+    }
+    if (extraMessages.length > 0) return { ...decision, messages: [...decision.messages, ...extraMessages] }
+    return decision
   }, { prepend: true })
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    const guarded = guardedToolAction(exec)
+    const state = exec?.agent === undefined ? null : routeStateFor(exec.agent)
+    if (!state || !guarded) return next()
+    const blockers = []
+    if (!state.routed) {
+      blockers.push({
+        gate: 'route',
+        message: 'rule-context 路由门禁：收到新用户消息后还没有调用 rule_context_load。请先按当前 L0 任务分类路由判断本轮分类并调用 rule_context_load；如果确实没有适用 L1，请用 categories: [] 记录空路由。完成前不允许修改文件、修改规则或执行构建/测试命令。',
+      })
+    }
+    if (state.availableSkills.length > 0 && !state.skillReviewed) {
+      blockers.push({
+        gate: 'skill-review',
+        message: 'rule-context skill 核验门禁：本轮尚未逐项核对当前会话可见的 skill 目录。请逐项判断所有可见 skill，命中项先调用 skill 加载，再调用 rule_context_skill_review 提交 reviewed（覆盖全部可见 skill 名称）与 selected（已加载的命中项，可为空）。完成前不允许写入或构建。',
+      })
+    }
+    const needsEdit = guarded === 'edit' && state.needsEdit
+    const needsBuild = guarded === 'build' && state.needsBuild
+    if ((needsEdit || needsBuild) && !state.confirmed) {
+      blockers.push({
+        gate: 'rule-guard',
+        message: 'rule-context 规则门禁：已加载的规则要求在执行此类操作前取得用户确认。请先向用户展示方案并用 ask_user_question 等待用户选择；在得到回答前不要修改代码或执行构建/测试。',
+      })
+    }
+    if (blockers.length > 0) {
+      const gates = blockers.map(blocker => blocker.gate)
+      await recordGuardEvent(exec.agent, 'guard-block', {
+        tool: exec.name,
+        action: guarded,
+        gate: gates.length === 1 ? gates[0] : gates.join(','),
+        gates,
+      })
+      return {
+        kind: 'deny',
+        reason: 'rule-context 写入前校验未完成，请一次性补齐以下项目：\n' + blockers.map(blocker => '- ' + blocker.message).join('\n'),
+      }
+    }
+    return next()
+  }, { prepend: true })
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    const state = exec?.agent === undefined ? null : routeStateFor(exec.agent)
+    if (state && exec?.name === 'skill' && result?.isError !== true) {
+      const skillName = typeof exec.arguments?.name === 'string' ? exec.arguments.name : ''
+      if (skillName) {
+        state.loadedSkills.add(skillName)
+        await recordGuardEvent(exec.agent, 'skill-loaded', { skill: skillName })
+      }
+    }
+    if (state?.routed && exec?.name === 'ask_user_question' && result?.isError !== true) {
+      state.confirmed = true
+      await recordGuardEvent(exec.agent, 'guard-confirmed', { via: 'ask_user_question' })
+    }
+    return next()
+  })
   void syncAgentsAfterStart(ctx)
 }
 
@@ -2374,6 +2693,9 @@ export const __testing = {
   handleRequest,
   syncAgents,
   resetLoadTracking() { loadedBySession.clear() },
+  resetRouteGuards() { routeGuards.clear() },
+  routeStateFor,
+  isBuildOrTestCommand,
   withScope(scope, fn) { return scopeStorage.run(scope, fn) },
   currentScope,
   workspaceKey,
@@ -2389,6 +2711,7 @@ export const __testing = {
   createAnalysisSubmitTool,
   createAnalysisDraftSubmitTool,
   createRuleEditTool,
+  createSkillReviewTool,
   applyActionBatch,
   startAnalysis,
   requestAnalysisDraft,
