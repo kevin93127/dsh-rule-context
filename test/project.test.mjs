@@ -14,6 +14,7 @@ async function withHome(fn) {
   const home = await mkdtemp(join(tmpdir(), 'dsh-rule-context-project-'))
   process.env.DSH_HOME = home
   try { return await fn(home) } finally {
+    await T.waitForStartupSync()
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
   }

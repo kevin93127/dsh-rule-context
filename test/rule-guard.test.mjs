@@ -14,6 +14,7 @@ async function withHome(fn) {
   T.resetLoadTracking()
   T.resetRouteGuards()
   try { return await fn(home) } finally {
+    await T.waitForStartupSync()
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
     T.resetRouteGuards()
@@ -245,6 +246,34 @@ test('skill 目录核验门禁：使用会话提供的 skill-catalog，要求逐
   assert.equal(allowedAgain.kind, 'allow')
 }))
 
+test('skill-catalog 位于 next() 返回的 decision.messages 时同样被捕获；未初始化的分析 agent 不受门禁影响', () => withHome(async () => {
+  assert.equal(plugin.isBuildOrTestCommand("python - <<'PY'\nprint('MSBuild bin\\Debug Release')\nPY"), false)
+  assert.equal(plugin.isBuildOrTestCommand('echo "npm test"'), false)
+  assert.equal(plugin.isBuildOrTestCommand('cd /repo && npm test'), true)
+  const { handlers } = makeCtx()
+  const uninitialized = await handlers['tools/pre-execute'](
+    { agent: { id: 'readonly-analysis-agent' }, name: 'bash', arguments: { command: 'dotnet build X.csproj' }, signal: new AbortController().signal },
+    allow,
+  )
+  assert.equal(uninitialized.kind, 'allow')
+
+  const agent = { id: 'guard-agent-decision', session: { id: 'guard-agent-decision', header: {} } }
+  const user = userMessage('读取旧会话并继续配置')
+  const catalog = {
+    role: 'user',
+    source: { kind: 'skill-catalog', entries: [{ name: 'skill-alpha' }, { name: 'skill-beta' }] },
+    content: [{ type: 'text', text: '<available_skills>…</available_skills>' }],
+  }
+  const withCatalog = async () => ({ kind: 'continue', messages: [user, catalog] })
+  const step = await handlers['agent/pre-step']({
+    agent, turn: 1, step: 1, signal: { aborted: false }, messages: [user],
+  }, withCatalog)
+  assert.deepEqual(T.routeStateFor(agent).availableSkills, ['skill-alpha', 'skill-beta'])
+  const reminders = step.messages.filter(message => message.source?.kind === 'rule-context')
+  assert.equal(reminders.length, 1)
+  assert.match(reminders[0].content[0].text, /2 个 skill/)
+}))
+
 test('guard 字段支持规则新增/更新/清除、导入导出与非法值校验', () => withHome(async () => {
   let doc = await plugin.readStore()
   doc = plugin.applyAction(doc, {
@@ -270,14 +299,104 @@ test('guard 字段支持规则新增/更新/清除、导入导出与非法值校
   }), /只支持 edit、build/)
 }))
 
-test('一键解析接受 robustness（规则强化）发现类别', () => {
+test('一键解析接受 robustness 与 generalization（通用规则提炼），且提炼动作可作为优化稿提交', () => {
+  const snapshot = { rules: [{ id: 'r1' }, { id: 'r2' }] }
   const report = plugin.normalizeAnalysisReport(
-    { id: 'analysis-test', snapshot: { rules: [{ id: 'r1' }] } },
+    { id: 'analysis-test', snapshot },
     {
       analysisId: 'analysis-test',
-      summary: '规则强化建议',
-      findings: [{ kind: 'robustness', ruleIds: ['r1'], evidence: '证据', description: '条件含糊', suggestion: '明确条件' }],
+      summary: '规则强化与通用规则提炼建议',
+      findings: [
+        { kind: 'robustness', ruleIds: ['r1'], evidence: '证据', description: '条件含糊', suggestion: '明确条件' },
+        { kind: 'generalization', ruleIds: ['r1', 'r2'], evidence: '两条规则都要求先确认', description: '通用确认纪律被分散在 L1', suggestion: '提取到 L0' },
+      ],
     },
   )
-  assert.equal(report.findings[0].kind, 'robustness')
+  assert.deepEqual(report.findings.map(finding => finding.kind), ['robustness', 'generalization'])
+  const draft = plugin.normalizeAnalysisDraft(
+    { id: 'analysis-test', snapshot },
+    {
+      analysisId: 'analysis-test',
+      summary: '提炼通用确认纪律',
+      changes: [
+        { action: 'rule.add', level: 'L0', title: '确认纪律', content: '执行前先确认。' },
+        { action: 'rule.update', id: 'r1', title: '规则一', content: '保留该分类专属内容。' },
+        { action: 'rule.move', id: 'r2', level: 'L0' },
+      ],
+    },
+  )
+  assert.equal(draft.changes.length, 3)
+  assert.equal(plugin.applyAnalysisDraft(snapshot, { status: 'done', revision: 0, snapshot, draft }).rules.length, 3)
+})
+
+test('一键解析闭环：复述上轮仍存在/已解决 finding，并校验优化稿覆盖每条本轮 finding', () => {
+  const snapshot = { rules: [{ id: 'r1', number: 1, level: 'L0', title: '规则', content: '原文' }], categories: [] }
+  const baseline = {
+    analysisId: 'analysis-old',
+    revision: 2,
+    appliedRevision: 3,
+    findings: [
+      { id: 'F1', kind: 'other', ruleIds: ['r1'], evidence: '原文', description: '旧问题一', suggestion: '修复一' },
+      { id: 'F2', kind: 'other', ruleIds: ['r1'], evidence: '原文', description: '旧问题二', suggestion: '修复二' },
+    ],
+  }
+  const state = { id: 'analysis-new', snapshot, baseline }
+  const nextFinding = {
+    kind: 'other', ruleIds: ['r1'], evidence: '原文', description: '仍存在的旧问题一', suggestion: '修复一',
+  }
+  assert.throws(
+    () => plugin.normalizeAnalysisReport(state, {
+      analysisId: state.id, summary: '未交代基线', findings: [{ ...nextFinding, priorFindingIds: ['F1'] }], resolvedFindingIds: [],
+    }),
+    /未交代上一轮已应用的全部 finding：缺少 F2/,
+  )
+  const report = plugin.normalizeAnalysisReport(state, {
+    analysisId: state.id,
+    summary: '复核上一轮',
+    findings: [{ ...nextFinding, priorFindingIds: ['F1'] }],
+    resolvedFindingIds: ['F2'],
+  })
+  assert.equal(report.findings[0].id, 'F1')
+  assert.deepEqual(report.findings[0].priorFindingIds, ['F1'])
+  assert.deepEqual(report.comparison, {
+    previousAnalysisId: 'analysis-old', previousRevision: 2, previousCount: 2,
+    resolvedCount: 1, persistingCount: 1, newCount: 0,
+  })
+
+  const draftState = { id: state.id, snapshot, report }
+  const change = { action: 'rule.update', id: 'r1', title: '规则', content: '已修订', addresses: ['F1'] }
+  const draft = plugin.normalizeAnalysisDraft(draftState, {
+    analysisId: state.id, summary: '修订', changes: [change], unresolved: [],
+  })
+  assert.deepEqual(draft.changes[0].addresses, ['F1'])
+  assert.deepEqual(draft.unresolved, [])
+  assert.throws(
+    () => plugin.normalizeAnalysisDraft(draftState, {
+      analysisId: state.id, summary: '漏了覆盖',
+      changes: [{ ...change, addresses: undefined }],
+    }),
+    /addresses 必须至少引用一条本次解析的 finding id/,
+  )
+
+  const report2 = {
+    ...report,
+    findings: [
+      ...report.findings,
+      { id: 'F2', kind: 'other', ruleIds: ['r1'], evidence: '原文', description: '新问题', suggestion: '修复', priorFindingIds: [] },
+    ],
+  }
+  const state2 = { ...draftState, report: report2 }
+  assert.throws(
+    () => plugin.normalizeAnalysisDraft(state2, {
+      analysisId: state.id, summary: '漏了 F2', changes: [change], unresolved: [],
+    }),
+    /未覆盖：F2/,
+  )
+  const withUnresolved = plugin.normalizeAnalysisDraft(state2, {
+    analysisId: state.id,
+    summary: 'F2 需人工决定',
+    changes: [change],
+    unresolved: [{ findingId: 'F2', reason: '涉及业务权限选择，需用户确认' }],
+  })
+  assert.deepEqual(withUnresolved.unresolved, [{ findingId: 'F2', reason: '涉及业务权限选择，需用户确认' }])
 })

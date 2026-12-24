@@ -13,6 +13,7 @@ async function withHome(fn) {
   const home = await mkdtemp(join(tmpdir(), 'dsh-rule-context-analysis-'))
   process.env.DSH_HOME = home
   try { return await fn(home) } finally {
+    await T.waitForStartupSync()
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous
   }
@@ -239,26 +240,29 @@ test('结构化优化稿：可提交、预览获取、一次应用并记录历�
   await assert.rejects(() => draftTool.execute({
     analysisId: state.id,
     summary: '修改',
-    changes: [{ action: 'rule.update', id: ruleId, title: '新标题', content: '新正文。' }],
+    changes: [{ action: 'rule.update', id: ruleId, title: '新标题', content: '新正文。', addresses: ['F1'] }],
   }, { agent: { id: 'wrong-session' } }), /其他会话/)
   await assert.rejects(() => draftTool.execute({
     analysisId: state.id,
     summary: '非法改动',
-    changes: [{ action: 'rule.update', id: 'no-such-rule', title: '新标题', content: '新正文。' }],
+    changes: [{ action: 'rule.update', id: 'no-such-rule', title: '新标题', content: '新正文。', addresses: ['F1'] }],
   }, { agent: { id: 'analysis-session-1' } }), /无法应用/)
   const draftResult = await draftTool.execute({
     analysisId: state.id,
     summary: '修订旧规则并新增一条',
     changes: [
-      { action: 'rule.update', id: ruleId, title: '新标题', content: '新正文。', reason: '更准确' },
-      { action: 'rule.add', level: 'L1', categoryId, title: '新增规则', content: '新增规则正文。' },
+      { action: 'rule.update', id: ruleId, title: '新标题', content: '新正文。', addresses: ['F1'], reason: '更准确' },
+      { action: 'rule.add', level: 'L1', categoryId, title: '新增规则', content: '新增规则正文。', addresses: ['F1'] },
     ],
+    unresolved: [],
   }, { agent: { id: 'analysis-session-1' } })
   assert.match(draftResult, /2 项可应用改动/)
 
   const got = await request(ctx, 'GET')
   assert.equal(got.json.analysis.draft.changes.length, 2)
   assert.equal(got.json.analysis.draft.changes[0].reason, '更准确')
+  assert.deepEqual(got.json.analysis.draft.changes[0].addresses, ['F1'])
+  assert.deepEqual(got.json.analysis.draft.unresolved, [])
   assert.equal(got.json.analysis.draft.summary, '修订旧规则并新增一条')
 
   const applied = await request(ctx, 'POST', { action: 'analysis.apply', expectedRevision: doc.revision })
@@ -273,6 +277,12 @@ test('结构化优化稿：可提交、预览获取、一次应用并记录历�
   const again = await request(ctx, 'POST', { action: 'analysis.apply', expectedRevision: applied.json.document.revision })
   assert.equal(again.statusCode, 409)
   assert.match(again.json.error, /已经应用/)
+
+  const restarted = await request(ctx, 'POST', { action: 'analysis.start', expectedRevision: applied.json.document.revision })
+  assert.equal(restarted.statusCode, 200)
+  const nextState = await T.readAnalysisState()
+  assert.deepEqual(nextState.baseline.findings.map(finding => finding.id), ['F1'])
+  assert.match(calls.prompts.at(-1).content[0].text, /上一轮已应用报告复核/)
 }))
 
 test('applyAnalysisDraft 拒绝过期 revision、被外部改动的快照和已应用的报告', () => withHome(async () => {

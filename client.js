@@ -188,6 +188,7 @@ window.__ModuleLoader__.load({
       redundant: "冗余 / 非必要细节",
       routing: "分类与路由",
       robustness: "规则强化 / 可遵守性",
+      generalization: "通用规则提炼",
       other: "其他",
     }
 
@@ -821,6 +822,7 @@ window.__ModuleLoader__.load({
     function AnalysisApplyDialog({ analysis, doc, busy, error, onClose, onSubmit }) {
       const draft = analysis?.draft
       const changes = draft && Array.isArray(draft.changes) ? draft.changes : []
+      const unresolved = draft && Array.isArray(draft.unresolved) ? draft.unresolved : []
       const currentRevision = Number.isFinite(doc?.revision) ? doc.revision : 0
       const footer = [
         h(Button, { key: "cancel", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "取消"),
@@ -848,6 +850,9 @@ window.__ModuleLoader__.load({
               const beforeRule = Array.isArray(doc?.rules) ? doc.rules.find(item => item.id === change?.id) : null
               return h("div", { className: "rcx-apply-change", key: "apply-change-" + index },
                 h("p", { className: "rcx-analysis-summary" }, (index + 1) + ". " + describeAnalysisChange(change, doc)),
+                Array.isArray(change.addresses) && change.addresses.length > 0
+                  ? h("p", { className: "rcx-help" }, "对应 finding：" + change.addresses.join("、"))
+                  : null,
                 change.reason ? h("p", { className: "rcx-help" }, "理由：" + change.reason) : null,
                 change.action === "rule.update" && beforeRule
                   ? renderPreview(beforeRule.content ?? "", change.content ?? "")
@@ -855,6 +860,12 @@ window.__ModuleLoader__.load({
               )
             }),
           ),
+          unresolved.length > 0
+            ? h("div", { className: "rcx-analysis-draft" },
+                h("p", { className: "rcx-label" }, "本轮未处理的 finding · " + unresolved.length + " 项"),
+                unresolved.map(entry => h("p", { className: "rcx-desc", key: "unresolved-" + entry.findingId }, entry.findingId + "：" + entry.reason)),
+              )
+            : null,
           error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
         ),
       )
@@ -1345,16 +1356,24 @@ window.__ModuleLoader__.load({
             h("p", { className: "rcx-desc" }, "已创建一个新的本地解析会话，正在分析规则。完成后本卡片会自动刷新；也可以稍后回来查看。"),
           ) : null,
           analysis.status === "failed" ? h("p", { className: "rcx-error", role: "alert" }, analysis.error || "规则解析失败，请重新点击「一键解析」。") : null,
-          applied ? h("p", { className: "rcx-hint" }, "已应用优化稿，revision " + (analysis.appliedRevision ?? "?") + "。如需继续调整，请重新点击「一键解析」。") : null,
+          applied ? h("p", { className: "rcx-hint" }, "已应用优化稿，revision " + (analysis.appliedRevision ?? "?") + "。请重新点击「一键解析」核验：新一轮会标出已解决、仍存在和新增的问题。") : null,
           analysis.status === "done" && report
             ? (analysisExpanded
               ? h("div", { className: "rcx-analysis-body" },
                 h("p", { className: "rcx-analysis-summary" }, "结论：" + (report.summary || "")),
+                report.comparison
+                  ? h("p", { className: "rcx-analysis-summary" }, "与上一轮已应用报告对比：已解决 " + report.comparison.resolvedCount + " 条，仍存在 " + report.comparison.persistingCount + " 条，新增 " + report.comparison.newCount + " 条。")
+                  : null,
                 Array.isArray(report.findings) && report.findings.length > 0
                   ? report.findings.map((finding, index) => h("div", { className: "rcx-finding", key: "finding-" + index },
                     h("div", { className: "rcx-finding-head" },
                       h("span", { className: "rcx-tag" }, ANALYSIS_KIND_LABELS[finding.kind] || finding.kind),
-                      h("span", { className: "rcx-finding-meta" }, "涉及规则：" + (finding.ruleIds || []).join("、")),
+                      h("span", { className: "rcx-finding-meta" },
+                        (finding.id ? "编号 " + finding.id + " · " : "")
+                        + "涉及规则：" + (finding.ruleIds || []).join("、")
+                        + (Array.isArray(finding.priorFindingIds) && finding.priorFindingIds.length > 0
+                          ? " · 上轮仍存在：" + finding.priorFindingIds.join("、")
+                          : "")),
                     ),
                     h("p", { className: "rcx-desc" }, "问题：" + (finding.description || "")),
                     h("p", { className: "rcx-desc" }, "证据：" + (finding.evidence || "")),

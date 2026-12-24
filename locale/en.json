@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Rule Context (dsh-rule-context)",
-    "description": "L0/L1 rule management for DeepSeek Harness with on-demand loading, per-turn route and skill-catalog review gates, optional rule confirmation/execution guards, reference hints, import/export, and one-click analysis with robustness suggestions."
+    "description": "L0/L1 rule management for DeepSeek Harness with on-demand loading, per-turn route and skill-catalog review gates, optional rule confirmation/execution guards, reference hints, import/export, and one-click analysis with robustness, generalization and finding-coverage recheck loops."
   }
 }

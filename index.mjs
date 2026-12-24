@@ -19,7 +19,7 @@ const HISTORY_LIMIT = 30
 const INIT_TIMEOUT_MS = 10 * 60 * 1000
 const ANALYSIS_TIMEOUT_MS = 15 * 60 * 1000
 const L0_BUDGET = 12000
-const ANALYSIS_KINDS = new Set(['duplicate', 'conflict', 'redundant', 'routing', 'robustness', 'other'])
+const ANALYSIS_KINDS = new Set(['duplicate', 'conflict', 'redundant', 'routing', 'robustness', 'generalization', 'other'])
 const GENERATED_NOTICE = '<!-- 本文件由 DSH 规则管理插件（rule-context）依据 rules/rules.json 自动生成；请勿手工编辑，改动会被下次保存覆盖。 -->'
 const LEGACY_RULE_TITLE = '原有规则（自动导入）'
 let hostContext = null
@@ -30,13 +30,14 @@ const draftRequestsInFlight = new Set()
 let loadLogWrite = Promise.resolve()
 const routeGuards = new Map()
 let guardLogWrite = Promise.resolve()
+let startupSync = Promise.resolve()
 const scopeStorage = new AsyncLocalStorage()
 const GLOBAL_SCOPE = Object.freeze({ kind: 'global' })
 const INSTRUCTION_FILES = new Set(['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 'CLAUDE.local.md'])
 const SKIPPED_DIRECTORIES = new Set(['.git', 'node_modules', '.venv', 'venv', 'dist', 'build', '.next', 'out', 'coverage', 'target', 'obj', 'bin'])
 const RULE_GUARD_ACTIONS = new Set(['edit', 'build'])
 const RULE_GUARD_EDIT_TOOLS = new Set(['edit', 'apply_patch', 'write', 'rule_context_edit'])
-const BUILD_OR_TEST_COMMAND = /(?:^|[\s;&|])(?:dotnet\s+(?:build|test|publish)|msbuild\b|npm\s+(?:run\s+)?(?:build|test)|pnpm\s+(?:run\s+)?(?:build|test)|yarn\s+(?:run\s+)?(?:build|test)|bun\s+(?:run\s+)?(?:build|test)|npx\s+(?:tsc|vue-tsc|vite\s+build|jest|vitest)|tsc\b|vue-tsc\b|vite\s+build|jest\b|vitest\b|pytest\b|go\s+(?:build|test)|cargo\s+(?:build|test)|mvn\s+(?:test|package|verify)|gradlew?\s+(?:build|test)|make(?:\s|$))/i
+const BUILD_OR_TEST_COMMAND = /(?:^|[\n;&|])\s*\(?\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:dotnet\s+(?:build|test|publish)|msbuild\b|npm\s+(?:run\s+)?(?:build|test)|pnpm\s+(?:run\s+)?(?:build|test)|yarn\s+(?:run\s+)?(?:build|test)|bun\s+(?:run\s+)?(?:build|test)|npx\s+(?:tsc|vue-tsc|vite\s+build|jest|vitest)|tsc\b|vue-tsc\b|vite\s+build|jest\b|vitest\b|pytest\b|go\s+(?:build|test)|cargo\s+(?:build|test)|mvn\s+(?:test|package|verify)|gradlew?\s+(?:build|test)|make(?:\s|$))/i
 
 function dshHome() {
   return process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
@@ -232,6 +233,21 @@ function isContinuationOnlyMessageBatch(messages) {
     }
   }
   return texts.length > 0 && isContinuationMessage(texts.join('\n'))
+}
+
+function mergePreStepMessages(messages, decisionMessages) {
+  const merged = []
+  const seen = new Set()
+  for (const message of [
+    ...(Array.isArray(messages) ? messages : []),
+    ...(Array.isArray(decisionMessages) ? decisionMessages : []),
+  ]) {
+    const key = message?.id ?? message
+    if (seen.has(key)) continue
+    seen.add(key)
+    merged.push(message)
+  }
+  return merged
 }
 
 function skillCatalogNamesFromMessages(messages) {
@@ -1608,6 +1624,7 @@ export function applyRuleImport(doc, payload, mode = 'replace') {
 
 function buildAnalysisPrompt(state) {
   const scope = currentScope()
+  const baseline = Array.isArray(state.baseline?.findings) ? state.baseline.findings : []
   const lines = [
     '你收到一条由 rule-context 插件发起的「规则一键解析」只读分析任务。',
     `分析范围：${analysisScopeLabel()}；规则库 revision ${state.revision}。`,
@@ -1620,16 +1637,34 @@ function buildAnalysisPrompt(state) {
     '- redundant：冗余、不必要的细节，或可以合并、精炼的规则；',
     '- routing：分类、分级或路由问题（放错 L0/L1、分类描述不清、缺少适用示例等）；',
     '- robustness：规则可遵守性不足（条件或例外含糊、授权边界不清、缺少停止/确认/验证条件、把必须动作写成建议等）。这是通用规则强化维度，不要按某个固定业务场景或分类 id 预设；',
+    '- generalization：通用规则提炼。检查 L1 规则中是否存在不依赖具体任务分类、可提炼为常驻 L0 的通用约束（如跨类型的确认纪律、停止条件、证据要求、输出约定等）。不要按固定分类名判定；只有脱离原分类上下文后仍语义正确、不会误伤其他任务的规则才可提升，不要把业务专属细节带进 L0；',
     '- other：其他影响规则质量的问题。',
     '',
     '要求：',
     '- 只读分析。不要修改任何文件，不要调用规则管理 API，也不要自动应用任何改动。',
     '- 每条 finding 必须至少引用一条真实 rule id，并提供原文 evidence 和可执行的 suggestion。',
     '- robustness 的 suggestion 应指出如何把原文改为明确、可判定的规则；如果适合加结构化执行门禁，可在优化稿中给 rule.update 提供可选的 guard: {"confirmBefore":["edit","build"]}（可用值仅 edit、build），并在 reason 中说明。不要只针对某一次事故写死规则内容。',
+    '- generalization 的 suggestion 要说明哪些部分是跨类型通用的、提取后原 L1 还保留什么。多个规则共用一个通用核心时，ruleIds 引用全部来源规则；不要简单把整个 L1 规则搬走。',
     '- 没有把握的内容写入 uncertainties；不要编造。没有发现问题时 findings 可为空数组。',
     '',
+    ...(baseline.length > 0
+      ? [
+          `【上一轮已应用报告复核】基线共 ${baseline.length} 条 finding，请逐条判断当前快照里是否仍存在：`,
+          JSON.stringify(baseline.map((finding, index) => ({
+            id: analysisFindingId(finding, index),
+            kind: finding.kind,
+            ruleIds: finding.ruleIds,
+            description: finding.description,
+          }))),
+          '- 仍存在的问题：在本轮对应 finding 的 priorFindingIds 中填入上轮 id（一条新 finding 可对应多条旧 finding）；',
+          '- 已不再存在的问题：把上轮 id 填入顶层 resolvedFindingIds；所有基线 id 必须且只能在 priorFindingIds 或 resolvedFindingIds 中出现，不能遗漏或重叠；',
+          '- 不确定是否已解决时按仍存在处理（写入 priorFindingIds），并把不确定点写入 uncertainties，不要强行归为已解决。',
+          '- 新发现的问题 priorFindingIds 传 []。新增的 priorFindingIds / resolvedFindingIds 不改变原有 finding 的 kind、ruleIds、evidence、description、suggestion 要求。',
+        ]
+      : ['- 没有上一轮已应用报告：每个 finding 的 priorFindingIds 传 []，顶层 resolvedFindingIds 传 []。']),
+    '',
     '完成后必须调用工具 rule_context_analysis_submit，参数结构：',
-    `{"analysisId":"${state.id}","summary":"不超过 300 字的结论","findings":[{"kind":"duplicate","ruleIds":["rule-..."],"evidence":"原文片段","description":"问题说明","suggestion":"建议"}],"uncertainties":["未确认的点"]}`,
+    `{"analysisId":"${state.id}","summary":"不超过 300 字的结论","findings":[{"kind":"duplicate","ruleIds":["rule-..."],"evidence":"原文片段","description":"问题说明","suggestion":"建议","priorFindingIds":[]}],"resolvedFindingIds":[],"uncertainties":["未确认的点"]}`,
     '提交工具会保存报告并刷新规则管理页的解析结果。不要把分析结果只写在回复里。',
   ]
   if (scope.kind === 'project') lines.splice(3, 0, `工作区：${scope.workspaceTitle || basename(scope.workspacePath)}（${scope.workspacePath}）`)
@@ -1644,6 +1679,20 @@ async function startAnalysis(ctx, doc) {
   if (!Array.isArray(doc.rules) || doc.rules.length === 0) fail('当前范围的规则尚未按 L0/L1 结构化，暂不能一键解析。请先导入或手工新增 L0/L1 规则，再使用一键解析。', 409, 'RULE_CONTEXT_NOT_STRUCTURED')
   const scope = currentScope()
   const now = new Date().toISOString()
+  let baseline = null
+  if (existing?.appliedAt && existing.report && Array.isArray(existing.report.findings)) {
+    baseline = {
+      analysisId: existing.id,
+      revision: existing.revision,
+      appliedRevision: existing.appliedRevision ?? null,
+      findings: existing.report.findings.map((finding, index) => ({
+        ...structuredClone(finding),
+        id: analysisFindingId(finding, index),
+      })),
+    }
+  } else if (existing?.baseline) {
+    baseline = structuredClone(existing.baseline)
+  }
   const state = {
     version: 1,
     id: `analysis-${randomUUID()}`,
@@ -1655,6 +1704,7 @@ async function startAnalysis(ctx, doc) {
       : { kind: 'global' },
     snapshot: structuredClone(doc),
     report: null,
+    ...(baseline ? { baseline } : {}),
   }
   await writeAnalysisState(state)
   try {
@@ -1696,6 +1746,10 @@ function cleanAnalysisText(value, label, max = 4000) {
   return text
 }
 
+function analysisFindingId(finding, index) {
+  return typeof finding?.id === 'string' && finding.id.trim() !== '' ? finding.id.trim() : `F${index + 1}`
+}
+
 /** 纯函数：校验分析会话提交的结构化报告。 */
 export function normalizeAnalysisReport(state, payload) {
   if (!isRecord(payload)) fail('提交必须是一个对象')
@@ -1704,6 +1758,9 @@ export function normalizeAnalysisReport(state, payload) {
   if (!Array.isArray(payload.findings)) fail('findings 必须是数组')
   if (payload.findings.length > 100) fail('findings 最多 100 条')
   const knownIds = new Set((state.snapshot?.rules ?? []).map(rule => rule.id))
+  const baselineFindings = Array.isArray(state.baseline?.findings) ? state.baseline.findings : []
+  const baselineIds = new Set(baselineFindings.map((finding, index) => analysisFindingId(finding, index)))
+  const persistingIds = new Set()
   const findings = payload.findings.map((item, index) => {
     if (!isRecord(item)) fail(`findings[${index}] 必须是对象`)
     const kind = String(item.kind ?? '')
@@ -1711,18 +1768,59 @@ export function normalizeAnalysisReport(state, payload) {
     if (!Array.isArray(item.ruleIds) || item.ruleIds.length === 0) fail(`findings[${index}] 至少需要引用一条规则 id`)
     const ruleIds = [...new Set(item.ruleIds.map(id => String(id)))]
     if (ruleIds.some(id => !knownIds.has(id))) fail(`findings[${index}] 引用了本次快照中不存在的规则 id`)
+    const rawPrior = item.priorFindingIds ?? []
+    if (!Array.isArray(rawPrior)) fail(`findings[${index}].priorFindingIds 必须是数组`)
+    const priorFindingIds = [...new Set(rawPrior.map(id => {
+      if (typeof id !== 'string' || id.trim() === '') fail(`findings[${index}].priorFindingIds 只能包含非空字符串`)
+      return id.trim()
+    }))]
+    const unknownPrior = priorFindingIds.filter(id => !baselineIds.has(id))
+    if (unknownPrior.length > 0) fail(`findings[${index}].priorFindingIds 引用了不存在的上轮 finding：${unknownPrior.join('、')}`)
+    for (const id of priorFindingIds) persistingIds.add(id)
     return {
+      id: `F${index + 1}`,
       kind,
       ruleIds,
       evidence: cleanAnalysisText(item.evidence, `findings[${index}].evidence`, 4000),
       description: cleanAnalysisText(item.description, `findings[${index}].description`, 4000),
       suggestion: cleanAnalysisText(item.suggestion, `findings[${index}].suggestion`, 4000),
+      priorFindingIds,
     }
   })
   const rawUncertainties = payload.uncertainties ?? []
   if (!Array.isArray(rawUncertainties)) fail('uncertainties 必须是数组')
   const uncertainties = rawUncertainties.map((item, index) => cleanAnalysisText(item, `uncertainties[${index}]`, 2000))
-  return { summary, findings, uncertainties, submittedAt: new Date().toISOString() }
+  const rawResolved = payload.resolvedFindingIds ?? []
+  if (!Array.isArray(rawResolved)) fail('resolvedFindingIds 必须是数组')
+  const resolvedFindingIds = [...new Set(rawResolved.map(id => {
+    if (typeof id !== 'string' || id.trim() === '') fail('resolvedFindingIds 只能包含非空字符串')
+    return id.trim()
+  }))]
+  const unknownResolved = resolvedFindingIds.filter(id => !baselineIds.has(id))
+  if (unknownResolved.length > 0) fail(`resolvedFindingIds 引用了不存在的上轮 finding：${unknownResolved.join('、')}`)
+  const overlap = resolvedFindingIds.filter(id => persistingIds.has(id))
+  if (overlap.length > 0) fail(`findings[].priorFindingIds 与 resolvedFindingIds 不能引用同一条上轮 finding：${overlap.join('、')}`)
+  const missingBaseline = [...baselineIds].filter(id => !persistingIds.has(id) && !resolvedFindingIds.includes(id))
+  if (missingBaseline.length > 0) {
+    fail(`解析报告未交代上一轮已应用的全部 finding：缺少 ${missingBaseline.join('、')}。仍存在的填入 findings[].priorFindingIds，已解决的填入 resolvedFindingIds`)
+  }
+  const comparison = baselineFindings.length > 0
+    ? {
+        previousAnalysisId: state.baseline?.analysisId ?? null,
+        previousRevision: state.baseline?.revision ?? null,
+        previousCount: baselineFindings.length,
+        resolvedCount: resolvedFindingIds.length,
+        persistingCount: persistingIds.size,
+        newCount: findings.filter(finding => finding.priorFindingIds.length === 0).length,
+      }
+    : null
+  return {
+    summary,
+    findings,
+    uncertainties,
+    ...(comparison ? { comparison } : {}),
+    submittedAt: new Date().toISOString(),
+  }
 }
 
 /** 纯函数：校验解析会话提交的结构化优化稿；改动先在快照副本上完整试跑。 */
@@ -1734,21 +1832,60 @@ export function normalizeAnalysisDraft(state, payload) {
   if (payload.changes.length > 50) fail('changes 最多 50 条')
   const summary = cleanOptional(payload.summary, 'summary')
   if (summary.length > 2000) fail('summary 过长（最多 2000 字）')
+  const reportFindings = Array.isArray(state.report?.findings) ? state.report.findings : []
+  const findingIds = new Set(reportFindings.map((finding, index) => analysisFindingId(finding, index)))
   let scratch = structuredClone(state.snapshot)
   const changes = []
+  const addressedFindingIds = new Set()
   for (const [index, item] of payload.changes.entries()) {
     if (!isRecord(item)) fail(`changes[${index}] 必须是对象`)
-    const { reason: rawReason, ...action } = item
+    const { reason: rawReason, addresses: rawAddresses, ...action } = item
     const reason = cleanOptional(rawReason, `changes[${index}].reason`)
     if (reason.length > 1000) fail(`changes[${index}].reason 过长（最多 1000 字）`)
+    let addresses = []
+    if (findingIds.size > 0) {
+      if (!Array.isArray(rawAddresses) || rawAddresses.length === 0) {
+        fail(`changes[${index}].addresses 必须至少引用一条本次解析的 finding id`)
+      }
+      addresses = [...new Set(rawAddresses.map(id => {
+        if (typeof id !== 'string' || id.trim() === '') fail(`changes[${index}].addresses 只能包含非空字符串`)
+        return id.trim()
+      }))]
+      const unknown = addresses.filter(id => !findingIds.has(id))
+      if (unknown.length > 0) fail(`changes[${index}].addresses 引用了不存在的 finding id：${unknown.join('、')}`)
+      for (const id of addresses) addressedFindingIds.add(id)
+    } else if (rawAddresses !== undefined && !Array.isArray(rawAddresses)) {
+      fail(`changes[${index}].addresses 必须是数组`)
+    }
     try {
       scratch = applyAction(scratch, action)
     } catch (error) {
       fail(`changes[${index}] 无法应用：${error?.message ?? error}`, Number.isInteger(error?.status) ? error.status : 400)
     }
-    changes.push(reason ? { ...structuredClone(action), reason } : structuredClone(action))
+    changes.push({
+      ...structuredClone(action),
+      ...(addresses.length > 0 ? { addresses } : {}),
+      ...(reason ? { reason } : {}),
+    })
   }
-  return { summary, changes, submittedAt: new Date().toISOString() }
+  const unresolved = []
+  if (findingIds.size > 0) {
+    const rawUnresolved = payload.unresolved ?? []
+    if (!Array.isArray(rawUnresolved)) fail('unresolved 必须是数组')
+    for (const [index, item] of rawUnresolved.entries()) {
+      if (!isRecord(item)) fail(`unresolved[${index}] 必须是对象`)
+      const findingId = typeof item.findingId === 'string' ? item.findingId.trim() : ''
+      if (!findingIds.has(findingId)) fail(`unresolved[${index}].findingId 不是本次解析的 finding id：${findingId || '（空）'}`)
+      if (addressedFindingIds.has(findingId)) fail(`finding ${findingId} 同时出现在 changes[].addresses 与 unresolved 中`)
+      if (unresolved.some(entry => entry.findingId === findingId)) fail(`unresolved 重复引用 finding ${findingId}`)
+      unresolved.push({ findingId, reason: cleanRequired(item.reason, `unresolved[${index}].reason`) })
+    }
+    const missing = [...findingIds].filter(id => !addressedFindingIds.has(id) && !unresolved.some(entry => entry.findingId === id))
+    if (missing.length > 0) {
+      fail(`优化稿未交代所有解析发现，未覆盖：${missing.join('、')}。请为每条 finding 至少提供一条带 addresses 的改动，或在 unresolved 中说明原因`)
+    }
+  }
+  return { summary, changes, unresolved, submittedAt: new Date().toISOString() }
 }
 
 /** 纯函数：把已提交的结构化优化稿一次性应用到当前规则。 */
@@ -1811,10 +1948,12 @@ export function createAnalysisSubmitTool() {
               evidence: { type: 'string' },
               description: { type: 'string' },
               suggestion: { type: 'string' },
+              priorFindingIds: { type: 'array', items: { type: 'string' }, description: '上一轮已应用报告中仍存在的 finding id；新问题传 []。' },
             },
             required: ['kind', 'ruleIds', 'evidence', 'description', 'suggestion'],
           },
         },
+        resolvedFindingIds: { type: 'array', items: { type: 'string' }, description: '已确认不再存在的上一轮 finding id。' },
         uncertainties: { type: 'array', items: { type: 'string' } },
       },
       required: ['analysisId', 'summary', 'findings'],
@@ -1876,9 +2015,21 @@ export function createAnalysisDraftSubmitTool() {
                 },
                 required: ['confirmBefore'],
               },
+              addresses: { type: 'array', items: { type: 'string' }, description: '本改动所解决的 report.findings[].id；每条 finding 必须被至少一条 changes[].addresses 覆盖，或列入 unresolved。' },
               reason: { type: 'string' },
             },
             required: ['action'],
+          },
+        },
+        unresolved: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              findingId: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['findingId', 'reason'],
           },
         },
       },
@@ -1913,14 +2064,20 @@ async function requestAnalysisDraft(ctx, doc) {
   if (draftRequestsInFlight.has(state.id)) fail('优化稿请求已发出，请等待原解析会话生成，不要重复点击', 409)
   if (typeof state.sessionId !== 'string' || state.sessionId === '') fail('原规则解析会话不存在，无法生成优化稿，请重新解析', 409)
   if (typeof ctx?.sessionController?.prompt !== 'function') fail('sessionController 服务不可用', 503)
+  const persisting = (Array.isArray(state.report.findings) ? state.report.findings : [])
+    .filter((finding, index) => Array.isArray(finding.priorFindingIds) && finding.priorFindingIds.length > 0)
+    .map((finding) => analysisFindingId(finding, state.report.findings.indexOf(finding)))
   const promptText = [
     '请基于你刚才的规则解析报告，给出一份可直接应用的规则优化稿，并调用工具 rule_context_analysis_draft_submit 提交结构化改动。',
     `分析状态文件：${rulePaths().analysis}（里面包含 snapshot 与 report）。`,
     '只展示建议并提交草稿，不要写文件，也不要修改任何规则；用户在规则管理页预览并确认后才会应用。',
     '请在对话中给出：按 finding 逐条说明的修改理由、需要修改的规则（用规则编号和标题标识）、以及完整的优化后规则正文。',
-    '同时调用 rule_context_analysis_draft_submit：{"analysisId":"' + state.id + '","summary":"优化稿的简短说明","changes":[{"action":"rule.update","id":"rule-...","title":"...","content":"...","reason":"..."}]}。',
+    '同时调用 rule_context_analysis_draft_submit：{"analysisId":"' + state.id + '","summary":"优化稿的简短说明","changes":[{"action":"rule.update","id":"rule-...","title":"...","content":"...","addresses":["F1"],"reason":"..."}],"unresolved":[]}。',
     'changes 支持与设置页相同的 action：rule.update / rule.move / rule.delete / rule.add / category.add / category.update / category.delete；每条可带 reason。只能引用快照中真实存在的 id，不得编造 id。',
+    '每条 change 必须带 addresses 数组，值为它实际解决的 report.findings[].id（可多个）；finding id 取 report.findings[].id，旧报告没有 id 时按顺序为 F1、F2…。每条本轮 finding 必须至少被一个 changes[].addresses 覆盖；确实无法在本轮安全处理、或者不需要改动的，必须放入 unresolved: [{"findingId":"F1","reason":"具体原因"}]。没有解释的遗漏会被服务端拒绝；不要伪造已解决。',
+    ...(persisting.length > 0 ? [`本报告中的 ${persisting.join('、')} 是上一轮已应用后仍存在的问题（priorFindingIds 非空）。请针对这些残留问题重新设计修复，不能重复上一轮无效的同义改写，并同时覆盖本轮新增 finding。`] : []),
     '对于 robustness finding：在不改变原意的前提下，把模糊条件、例外边界、确认/停止条件写清；如适合，可同时给 rule.update/rule.add 增加 guard: {"confirmBefore":["edit","build"]} 来表达执行门禁。不要针对某个局部事故硬编码规则，保持通用可复用。',
+    '对于 generalization finding：单条 L1 整条都是通用规则时用 rule.move（level:"L0"）提升；从一条或多条 L1 提炼出的共用规则用 rule.add（level:"L0"）新建通用规则，同时用 rule.update 精简来源 L1 中已被提取的重复表述（原分类专属部分必须保留）。不要只写建议而不提交可应用的改动。',
     '没有可安全应用的改动时请不要调用该工具，只用文字说明。',
   ].join('\n')
   draftRequestsInFlight.add(state.id)
@@ -2551,8 +2708,9 @@ export function apply(ctx) {
     const decision = await next()
     if (decision.kind === 'reject' || signal?.aborted) return decision
     const extraMessages = []
+    const batchMessages = mergePreStepMessages(messages, decision.messages)
     try {
-      const catalogNames = skillCatalogNamesFromMessages(messages)
+      const catalogNames = skillCatalogNamesFromMessages(batchMessages)
       if (catalogNames !== null) {
         const catalogState = routeStateFor(agent)
         if (catalogState) {
@@ -2562,10 +2720,10 @@ export function apply(ctx) {
           if (changed) catalogState.skillReviewed = false
         }
       }
-      const userText = userMessageTextFromBatch(messages)
+      const userText = userMessageTextFromBatch(batchMessages)
       if (userText.trim() !== '') {
         const state = routeStateFor(agent)
-        const continuation = Boolean(state) && state.turn !== null && isContinuationOnlyMessageBatch(messages)
+        const continuation = Boolean(state) && state.turn !== null && isContinuationOnlyMessageBatch(batchMessages)
         if (state) {
           state.turn = turn
           if (!continuation) {
@@ -2604,8 +2762,8 @@ export function apply(ctx) {
   }, { prepend: true })
   ctx.on('tools/pre-execute', async (exec, next) => {
     const guarded = guardedToolAction(exec)
-    const state = exec?.agent === undefined ? null : routeStateFor(exec.agent)
-    if (!state || !guarded) return next()
+    const state = exec?.agent === undefined ? null : routeGuards.get(routeAgentKey(exec.agent))
+    if (!state || state.turn === null || !guarded) return next()
     const blockers = []
     if (!state.routed) {
       blockers.push({
@@ -2643,7 +2801,7 @@ export function apply(ctx) {
     return next()
   }, { prepend: true })
   ctx.on('tools/post-execute', async (exec, result, next) => {
-    const state = exec?.agent === undefined ? null : routeStateFor(exec.agent)
+    const state = exec?.agent === undefined ? null : routeGuards.get(routeAgentKey(exec.agent))
     if (state && exec?.name === 'skill' && result?.isError !== true) {
       const skillName = typeof exec.arguments?.name === 'string' ? exec.arguments.name : ''
       if (skillName) {
@@ -2657,7 +2815,7 @@ export function apply(ctx) {
     }
     return next()
   })
-  void syncAgentsAfterStart(ctx)
+  startupSync = syncAgentsAfterStart(ctx)
 }
 
 async function syncAgentsAfterStart(ctx) {
@@ -2694,6 +2852,7 @@ export const __testing = {
   syncAgents,
   resetLoadTracking() { loadedBySession.clear() },
   resetRouteGuards() { routeGuards.clear() },
+  waitForStartupSync() { return startupSync },
   routeStateFor,
   isBuildOrTestCommand,
   withScope(scope, fn) { return scopeStorage.run(scope, fn) },
