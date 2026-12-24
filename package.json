@@ -1,6 +1,6 @@
 {
   "name": "dsh-rule-context",
-  "version": "1.4.2",
+  "version": "1.5.0",
   "description": "为 DeepSeek Harness 提供用户级与项目级规则的 L0/L1 分级管理、按需加载与一键只读解析：每次会话自动加载 L0 规则底座，L1 规则按任务分类加载，并可生成结构化优化建议。",
   "icon": "icon.svg",
   "license": "MIT",
@@ -39,6 +39,9 @@
     "LICENSE",
     "docs"
   ],
+  "dependencies": {
+    "yaml": "^2.9.1"
+  },
   "scripts": {
     "test": "node --test test/*.test.mjs"
   },

@@ -5,9 +5,9 @@
 ## 功能
 
 - **规则管理设置页**：设置 → 规则管理。可选择「用户全局规则」或某个工作区的「项目级规则」，按 L0 规则底座、L1 任务分类查看规则。
-- **项目级规则**：按工作区管理；工作区根目录和嵌套目录中的 `AGENTS.md` / `CLAUDE.md` / `AGENTS.local.md` / `CLAUDE.local.md` 会列为候选，显式勾选后按 Markdown 标题块导入为项目级 L0 规则。**只读取这些文件，不会改写它们**。项目级 L0 在该工作区会话的首步自动注入；L1 用 `rule_context_load` 的 `scope: "project"` 按需加载。
+- **项目级规则**：按工作区管理；工作区根目录和嵌套目录中的 `AGENTS.md` / `CLAUDE.md` / `AGENTS.local.md` / `CLAUDE.local.md` 会列为候选，显式勾选后先预览按内容推荐的 L0/L1 级别（可逐条修改），确认后才按 Markdown 标题块导入为项目级规则。**只读取这些文件，不会改写它们**。项目级 L0 在该工作区会话的首步自动注入；L1 用 `rule_context_load` 的 `scope: "project"` 按需加载。
 - **完整管理操作**：新增、编辑、删除规则；新增、编辑、删除任务分类；L1 提升为 L0、L0 降级为 L1（降级时必须选择任务分类）。删除规则前会检查其他规则中可能对它的引用（规则 ID、完整标题或「第 N 节」），提示删除后会产生悬空引用并建议用「一键解析」优化；提示不阻止删除。
-- **规则导出 / 导入**：规则管理页工具栏可把当前管理范围（用户全局或项目级）导出为 JSON，包含分类、规则及 nextNumber。导入时校验格式并预览；目标范围没有既有规则时直接整库替换，有既有规则时可选择整库替换或合并追加（同 id 的导入规则跳过，编号冲突重新分配）。写入前记入历史版本，导入后 revision 加 1 并重新生成底座。
+- **规则导出 / 导入**：规则管理页工具栏可把当前管理范围（用户全局或项目级）导出为 JSON，包含分类、规则及 nextNumber。导入时除本插件导出的 JSON 外，还支持 Markdown/纯文本（`.md`、`.markdown`、`.txt`、`.cursorrules`、`.windsurfrules`、`.clinerules`）、Cursor `.mdc` 和通用 JSON/YAML 规则文件；详见下方「导入外部规则」。写入前记入历史版本，导入后 revision 加 1 并重新生成底座。
 - **自动生成 L0 底座**：规则保存在 `$DSH_HOME/rules/rules.json`，每次保存都会同步生成 `$DSH_HOME/AGENTS.md`。
 - **按需加载 L1**：主代理先读取底座中的「任务分类路由」，再调用 `rule_context_load` 加载命中的分类。可一次加载多个相关分类；项目级规则传入 `scope: "project"`，按当前会话的 `cwd` 匹配工作区。
 - **首次下载自动初始化**：没有规则数据时，插件会自动初始化；若机器上已有旧 `AGENTS.md`，会先备份并自动发起一个本地分类会话，把旧规则分到 L0 与各个 L1 分类。
@@ -53,6 +53,19 @@ dsh plugin --profile <profile> add dsh-rule-context
 5. 首次初始化提交前若手工修改过规则，自动提交会放弃覆盖，避免冲掉用户改动。
 
 自动分类会新建本地 DSH 会话并消耗模型调用。它不会把规则上传到任何外部服务。
+
+## 导入外部规则
+
+设置页工具栏的「导入规则」支持：
+
+- **本插件导出 JSON**：`format: "dsh-rule-context-export"`、`version: 1` 的导出文件，保留原有 L0/L1 与分类。
+- **Markdown / 纯文本**：`.md`、`.markdown`、`.txt`、`.cursorrules`、`.windsurfrules`、`.clinerules`，按 Markdown 标题切块；没有标题时整份文本作为一条规则。
+- **Cursor `.mdc`**：读取 frontmatter 的 `description`、`globs`、`alwaysApply`；`alwaysApply: true` 建议 L0，`false` 或指定 globs 时建议 L1。正文继续按 Markdown 标题切块。
+- **通用 JSON / YAML**：接受规则数组、`{ "rules": [...] }`、`{ "categories": [{ "rules": [...] }] }`，以及 `title`/`name`/`heading` 与 `content`/`text`/`instruction`/`instructions`/`body`/`prompt`/`description` 等常见字段别名；不识别的结构会明确报错。
+
+外部文件没有 L0/L1 信息时，会按内容用本地启发式给出 L0/L1 建议和理由（不调用模型），在导入预览中可逐条修改级别；L1 可选择已有分类，默认归入新建的「导入规则」分类。确认前不会写入。目标范围没有既有规则时整库替换，有既有规则时可选整库替换或合并追加；同 id 规则跳过，编号冲突重新分配。预览与导入沿用当前范围的 4 MB 文件、100 个分类与 1000 条规则上限。
+
+项目级「候选指令文件」也复用同一套推荐分级和预览弹窗；区别是只追加所选候选文件切出的规则，保留「相对路径 · 标题」来源标识，不提供整库替换；已导入过的文件（记录在 `sources`）不会再次出现在候选中。
 
 ## 数据位置
 

@@ -59,6 +59,16 @@ window.__ModuleLoader__.load({
 .rcx-rule-body-field { flex:1 1 auto; min-height:0; }
 .rcx-rule-textarea { flex:1 1 auto; min-height:320px; height:auto; }
 .rcx-modal.rcx-history-modal { width:min(760px,calc(100vw - 48px)); max-height:min(82vh,760px); }
+.rcx-modal.rcx-import-modal { width:min(760px,calc(100vw - 48px)); max-height:min(86vh,820px); }
+.rcx-import-list { display:flex; flex-direction:column; gap:8px; }
+.rcx-import-item { display:flex; flex-direction:column; gap:6px; padding:8px 10px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-sm); }
+.rcx-import-item-head { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; }
+.rcx-import-item-title { margin:0; font-size:13px; line-height:20px; font-weight:600; overflow-wrap:anywhere; }
+.rcx-import-controls { display:flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.rcx-import-level { width:auto; min-width:110px; }
+.rcx-import-category { width:auto; min-width:140px; max-width:240px; }
+.rcx-import-reason { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
+.rcx-import-body summary { cursor:pointer; }
 .rcx-cat-owner { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
 .rcx-search { flex:1; min-width:180px; }
 .rcx-history-list { display:flex; flex-direction:column; gap:8px; }
@@ -497,43 +507,166 @@ window.__ModuleLoader__.load({
 
     function ImportRulesDialog({ dialog, busy, error, onClose, onSubmit }) {
       const data = dialog.data
-      const l0Count = data.rules.filter(rule => rule.level === "L0").length
-      const l1Count = data.rules.length - l0Count
+      const external = Boolean(dialog.sourceKind) && dialog.sourceKind !== "plugin-export"
+      const projectCandidate = Boolean(dialog.projectImport)
+      const [rules, setRules] = useState(() => data.rules.map(rule => ({ ...rule })))
+      const [localError, setLocalError] = useState("")
+      const categoryOptions = []
+      const seenCategories = new Set()
+      for (const category of [
+        ...(dialog.existingCategories || []),
+        ...(data.categories || []),
+        ...(dialog.defaultCategory ? [dialog.defaultCategory] : []),
+      ]) {
+        if (category && typeof category.id === "string" && !seenCategories.has(category.id)) {
+          seenCategories.add(category.id)
+          categoryOptions.push(category)
+        }
+      }
+      const defaultCategoryId = dialog.defaultCategory?.id || categoryOptions[0]?.id || ""
+      const l0Count = rules.filter(rule => rule.level === "L0").length
+      const l1Count = rules.length - l0Count
       const hasExisting = dialog.existingRuleCount > 0 || dialog.existingCategoryCount > 0
+      function updateRuleLevel(index, level) {
+        setRules(current => current.map((rule, currentIndex) => {
+          if (currentIndex !== index) return rule
+          return {
+            ...rule,
+            level,
+            ...(level === "L1" && !rule.categoryId ? { categoryId: defaultCategoryId } : {}),
+          }
+        }))
+        setLocalError("")
+      }
+      function updateRuleCategory(index, categoryId) {
+        setRules(current => current.map((rule, currentIndex) => currentIndex === index ? { ...rule, categoryId } : rule))
+        setLocalError("")
+      }
+      function prepareExternalData() {
+        const usedCategories = new Map()
+        for (const rule of rules) {
+          if (rule.level !== "L1") continue
+          const category = categoryOptions.find(item => item.id === rule.categoryId)
+          if (!category) {
+            setLocalError("L1 规则「" + rule.title + "」需要选择一个任务分类")
+            return null
+          }
+          usedCategories.set(category.id, category)
+        }
+        return {
+          ...data,
+          categories: [...usedCategories.values()],
+          rules: rules.map(rule => ({ ...rule, categoryId: rule.level === "L1" ? rule.categoryId : null })),
+        }
+      }
       function submitImport(mode) {
+        let importData = data
+        if (external) {
+          importData = prepareExternalData()
+          if (!importData) return
+        }
+        setLocalError("")
+        if (projectCandidate) {
+          onSubmit(
+            { action: "project.import.confirm", files: dialog.projectImport.files, data: importData },
+            "已导入 " + rules.length + " 条项目级规则",
+          )
+          return
+        }
         onSubmit(
-          { action: "rule.import", mode, data },
-          mode === "replace" ? "已用导出文件整库替换当前规则" : "已按合并追加方式导入规则",
+          { action: "rule.import", mode, data: importData },
+          mode === "replace" ? "已用导入文件整库替换当前规则" : "已按合并追加方式导入规则",
         )
       }
       const footer = [
         h(Button, { key: "cancel", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "取消"),
       ]
-      if (hasExisting) {
+      if (hasExisting && !projectCandidate) {
         footer.push(h(Button, { key: "merge", variant: "outline", onClick: () => submitImport("merge"), disabled: busy }, busy ? "处理中…" : "合并追加"))
       }
-      footer.push(h(Button, { key: "replace", variant: "primary", onClick: () => submitImport("replace"), disabled: busy }, busy ? "处理中…" : (hasExisting ? "覆盖并导入" : "确认导入")))
+      footer.push(h(Button, {
+        key: "replace",
+        variant: "primary",
+        onClick: () => submitImport(projectCandidate ? "append" : "replace"),
+        disabled: busy,
+      }, busy ? "处理中…" : projectCandidate || !hasExisting ? "确认导入" : "覆盖并导入"))
       return h(Modal, {
         open: true,
         onClose: () => { if (!busy) onClose() },
         title: "导入规则文件",
         closeLabel: "关闭",
-        className: "rcx-modal",
+        className: "rcx-modal rcx-import-modal",
         contentClassName: "rcx-modal-content",
         footer,
       },
         h("div", { className: "rcx-form" },
-          h("p", { className: "rcx-message" }, "文件：" + dialog.fileName + (data.exportedAt ? " · 导出时间 " + formatTime(data.exportedAt) : "")),
-          h("p", { className: "rcx-message" }, "包含 " + data.categories.length + " 个分类、" + data.rules.length + " 条规则（L0 " + l0Count + " 条，L1 " + l1Count + " 条）。"),
-          h("p", { className: "rcx-message" }, hasExisting
-            ? "当前范围「" + dialog.targetLabel + "」已有 " + dialog.existingRuleCount + " 条规则、" + dialog.existingCategoryCount + " 个分类。请选择导入方式："
-            : "当前范围「" + dialog.targetLabel + "」没有既有规则，将按导出文件完整替换。"),
-          hasExisting
+          external
+            ? h(React.Fragment, null,
+                h("p", { className: "rcx-message" }, "文件：" + dialog.fileName + " · 格式：" + dialog.sourceLabel),
+                h("p", { className: "rcx-message" }, "识别出 " + rules.length + " 条规则，当前 L0 " + l0Count + " 条、L1 " + l1Count + " 条。初始分级由本地启发式推荐，请确认；可在下方逐条修改级别和分类。"),
+                ...(dialog.notes || []).map((note, index) => h("p", { className: "rcx-help", key: "import-note-" + index }, note)),
+              )
+            : h(React.Fragment, null,
+                h("p", { className: "rcx-message" }, "文件：" + dialog.fileName + (data.exportedAt ? " · 导出时间 " + formatTime(data.exportedAt) : "")),
+                h("p", { className: "rcx-message" }, "包含 " + data.categories.length + " 个分类、" + data.rules.length + " 条规则（L0 " + l0Count + " 条，L1 " + l1Count + " 条）。"),
+              ),
+          external
+            ? h("div", { className: "rcx-import-list" },
+                rules.map((rule, index) => {
+                  const recommendation = dialog.recommendations && dialog.recommendations[rule.id]
+                  return h("div", { className: "rcx-import-item", key: rule.id },
+                    h("div", { className: "rcx-import-item-head" },
+                      h("p", { className: "rcx-import-item-title" }, (index + 1) + ". " + rule.title),
+                      h("div", { className: "rcx-import-controls" },
+                        h("select", {
+                          className: "rcx-select rcx-import-level",
+                          "aria-label": "规则 " + rule.number + " 级别",
+                          value: rule.level,
+                          onChange: event => updateRuleLevel(index, event.target.value),
+                        },
+                          h("option", { value: "L0" }, "L0 · 规则底座"),
+                          h("option", { value: "L1" }, "L1 · 任务分类"),
+                        ),
+                        rule.level === "L1"
+                          ? h("select", {
+                              className: "rcx-select rcx-import-category",
+                              "aria-label": "规则 " + rule.number + " 分类",
+                              value: rule.categoryId || "",
+                              onChange: event => updateRuleCategory(index, event.target.value),
+                            },
+                              h("option", { value: "" }, "选择 L1 分类…"),
+                              categoryOptions.map(category => h("option", { key: category.id, value: category.id }, category.name)),
+                            )
+                          : null,
+                      ),
+                    ),
+                    recommendation
+                      ? h("p", { className: "rcx-import-reason" },
+                          "自动推荐：" + recommendation.level + " · " + recommendation.reason
+                            + (recommendation.level !== rule.level ? "（已改为 " + rule.level + "）" : ""))
+                      : null,
+                    h("details", { className: "rcx-import-body" },
+                      h("summary", { className: "rcx-help" }, "查看正文（" + String(rule.content || "").length + " 字）"),
+                      h("pre", { className: "rcx-diff" }, rule.content),
+                    ),
+                  )
+                }),
+              )
+            : null,
+          h("p", { className: "rcx-message" }, projectCandidate
+            ? (hasExisting
+                ? "当前范围「" + dialog.targetLabel + "」已有 " + dialog.existingRuleCount + " 条规则、" + dialog.existingCategoryCount + " 个分类。确认后仅追加本次所选候选文件的规则，不覆盖既有规则。"
+                : "确认后会把所选候选文件切出的规则追加到当前项目级规则库。")
+            : (hasExisting
+                ? "当前范围「" + dialog.targetLabel + "」已有 " + dialog.existingRuleCount + " 条规则、" + dialog.existingCategoryCount + " 个分类。请选择导入方式："
+                : "当前范围「" + dialog.targetLabel + "」没有既有规则，将按导入文件完整替换。")),
+          hasExisting && !projectCandidate
             ? h("div", { className: "rcx-finding", role: "note" },
-                h("p", { className: "rcx-message" }, "覆盖并导入：用导出文件完整替换当前范围（导入前状态记入历史版本，可恢复）。"),
+                h("p", { className: "rcx-message" }, "覆盖并导入：用导入文件完整替换当前范围（导入前状态记入历史版本，可恢复）。"),
                 h("p", { className: "rcx-message" }, "合并追加：保留当前规则，只追加目标范围没有的规则与分类；同 id 的导入规则会跳过，编号冲突的规则会重新分配编号。"),
               )
             : null,
+          localError ? h("p", { className: "rcx-error", role: "alert" }, localError) : null,
           error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
         ),
       )
@@ -800,7 +933,7 @@ window.__ModuleLoader__.load({
           if (scope.kind === "project") {
             const hasCandidates = candidates.some(item => !importedSources.has(item.relative))
             return hasCandidates
-              ? "当前项目级规则库还是空的，还没有按 L0/L1 结构化的规则，一键解析暂不可用。请先在上方「项目级候选指令文件」中勾选文件并点击「导入所选文件为 L0 规则」，导入后再使用。"
+              ? "当前项目级规则库还是空的，还没有按 L0/L1 结构化的规则，一键解析暂不可用。请先在上方「项目级候选指令文件」中勾选文件并点击「预览并导入所选文件」，确认分级后再使用。"
               : "当前项目级规则库还是空的，还没有按 L0/L1 结构化的规则，一键解析暂不可用。请先手工新增项目级 L0/L1 规则后再使用。"
           }
           return "当前用户级规则库还是空的，还没有按 L0/L1 结构化的规则，一键解析暂不可用。请先完成初始化或手工新增 L0/L1 规则后再使用。"
@@ -818,10 +951,38 @@ window.__ModuleLoader__.load({
         })
       }
 
-      function importPicked() {
+      async function importPicked() {
         if (pickedCandidates.size === 0) return
-        void submitAction({ action: "project.import", files: [...pickedCandidates] })
-        setPickedCandidates(new Set())
+        const files = [...pickedCandidates]
+        setBusy(true)
+        setError("")
+        setNotice("")
+        setImportError("")
+        try {
+          const payload = await apiRequest({ action: "project.import.preview", files }, scope)
+          const preview = payload.importPreview
+          if (!preview || !preview.data) throw new Error("服务器未返回导入预览")
+          setDialog({
+            kind: "rule-import",
+            data: preview.data,
+            fileName: files.join("、"),
+            sourceKind: preview.sourceKind,
+            sourceLabel: preview.sourceLabel,
+            recommendations: preview.recommendations || {},
+            notes: preview.notes || [],
+            defaultCategory: preview.defaultCategory || null,
+            existingCategories: categories,
+            projectImport: { files },
+            targetLabel: "项目级 · " + (scope.workspaceTitle || scope.workspacePath),
+            existingRuleCount: rules.length,
+            existingCategoryCount: categories.length,
+          })
+          setPickedCandidates(new Set())
+        } catch (err) {
+          setImportError("加载项目级候选预览失败：" + (err && err.message ? err.message : String(err)))
+        } finally {
+          setBusy(false)
+        }
       }
 
       function exportRules() {
@@ -849,14 +1010,27 @@ window.__ModuleLoader__.load({
         event.target.value = ""
         if (!file) return
         setImportError("")
+        setBusy(true)
         try {
           if (file.size > 4 * 1024 * 1024) throw new Error("文件超过 4 MB 上限")
-          const data = parseRuleExportFile(await file.text())
+          const payload = await apiRequest({
+            action: "rule.import.preview",
+            fileName: file.name,
+            text: await file.text(),
+          }, scope)
+          const preview = payload.importPreview
+          if (!preview || !preview.data) throw new Error("服务器未返回导入预览")
           setError("")
           setDialog({
             kind: "rule-import",
-            data,
+            data: preview.data,
             fileName: file.name,
+            sourceKind: preview.sourceKind,
+            sourceLabel: preview.sourceLabel,
+            recommendations: preview.recommendations || {},
+            notes: preview.notes || [],
+            defaultCategory: preview.defaultCategory || null,
+            existingCategories: categories,
             targetLabel: scope.kind === "project"
               ? "项目级 · " + (scope.workspaceTitle || scope.workspacePath)
               : "用户全局规则",
@@ -865,6 +1039,8 @@ window.__ModuleLoader__.load({
           })
         } catch (err) {
           setImportError("导入文件无效：" + (err && err.message ? err.message : String(err)))
+        } finally {
+          setBusy(false)
         }
       }
 
@@ -1153,9 +1329,9 @@ window.__ModuleLoader__.load({
                 size: "sm",
                 variant: "primary",
                 disabled: busy || pickedCandidates.size === 0,
-                onClick: importPicked,
-              }, busy ? "导入中…" : "导入所选文件为 L0 规则（" + pickedCandidates.size + "）"),
-              h("span", { className: "rcx-hint" }, "按 Markdown 标题切块为 L0 规则，导入后可继续编辑或降级为 L1。"),
+                onClick: () => { void importPicked() },
+              }, busy ? "加载预览中…" : "预览并导入所选文件（" + pickedCandidates.size + "）"),
+              h("span", { className: "rcx-hint" }, "先按内容推荐 L0/L1 分级，在预览中确认或修改后写入；文件只读不改。"),
             ) : null,
           ) : null,
           initializationPending ? h(React.Fragment, null,
@@ -1213,9 +1389,9 @@ window.__ModuleLoader__.load({
           h("input", {
             ref: importInputRef,
             type: "file",
-            accept: ".json,application/json",
+            accept: ".json,.yaml,.yml,.md,.markdown,.txt,.mdc,.cursorrules,.windsurfrules,.clinerules,application/json,text/markdown,text/plain,application/yaml,text/yaml",
             style: { display: "none" },
-            "aria-label": "选择规则导出文件",
+            "aria-label": "选择规则文件",
             onChange: handleImportFileChange,
           }),
           importError ? h("p", { className: "rcx-error", role: "alert" }, importError) : null,

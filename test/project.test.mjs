@@ -200,3 +200,44 @@ test('agent/pre-step 首步注入项目级 L0 底座，且同一 turn 只注入�
   const nonFirstStep = await handlers['agent/pre-step']({ agent: { session }, turn: 3, step: 2, signal: { aborted: false } }, makeDecision)
   assert.equal(nonFirstStep.messages.length, 0)
 }))
+
+test('项目级候选先预览推荐级别，确认后才按用户修改的级别追加', () => withHome(async home => {
+  const workspace = await makeWorkspace(home)
+  const nestedFile = join(workspace, 'nested', 'CLAUDE.md')
+  const original = '# 子目录约定\n\n## 代码改动\n\n当需要修改代码时，请先加载本分类。\n'
+  await writeFile(nestedFile, original, 'utf8')
+  const ctx = makeCtx([{ id: 'w1', path: workspace, title: '示例项目' }])
+  const url = projectUrl(workspace)
+
+  const preview = await request(ctx, 'POST', { action: 'project.import.preview', files: ['nested/CLAUDE.md'] }, url)
+  assert.equal(preview.statusCode, 200)
+  const imported = preview.json.importPreview
+  assert.equal(imported.data.rules.length, 1)
+  assert.equal(imported.data.rules[0].title, 'nested/CLAUDE.md · 子目录约定')
+  assert.equal(imported.data.rules[0].level, 'L1')
+  assert.match(imported.recommendations[imported.data.rules[0].id].reason, /任务限定/)
+  assert.equal(preview.json.document.revision, 0)
+  assert.equal(preview.json.document.rules.length, 0)
+  assert.equal(await readFile(nestedFile, 'utf8'), original)
+
+  const edited = JSON.parse(JSON.stringify(imported.data))
+  edited.rules[0].level = 'L0'
+  edited.rules[0].categoryId = null
+  edited.categories = []
+  const confirmed = await request(ctx, 'POST', {
+    action: 'project.import.confirm',
+    files: ['nested/CLAUDE.md'],
+    data: edited,
+    expectedRevision: 0,
+  }, url)
+  assert.equal(confirmed.statusCode, 200)
+  assert.equal(confirmed.json.document.revision, 1)
+  assert.equal(confirmed.json.document.rules.length, 1)
+  assert.equal(confirmed.json.document.rules[0].level, 'L0')
+  assert.equal(confirmed.json.document.rules[0].sourceFile, 'nested/CLAUDE.md')
+  assert.deepEqual(confirmed.json.document.sources, ['nested/CLAUDE.md'])
+  assert.equal(await readFile(nestedFile, 'utf8'), original)
+
+  const again = await request(ctx, 'POST', { action: 'project.import.preview', files: ['nested/CLAUDE.md'] }, url)
+  assert.equal(again.statusCode, 404)
+}))

@@ -8,6 +8,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { appendFile, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
+import { parse as parseYaml } from 'yaml'
 
 export const name = 'rule-context'
 export const inject = ['tools', 'webServer', 'sessionController', 'connection', 'connection.authentication']
@@ -504,6 +505,384 @@ export function splitLegacyRules(source) {
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+const IMPORT_DEFAULT_CATEGORY_NAME = '导入规则'
+const IMPORT_RULE_TITLE_FIELDS = ['title', 'name', 'heading']
+const IMPORT_RULE_CONTENT_FIELDS = ['content', 'text', 'instruction', 'instructions', 'body', 'prompt', 'markdown', 'rule', 'details', 'description']
+const IMPORT_L1_CUES = [
+  /(?:^|[。；;\n])\s*(?:当|如果)[^。\n]{0,50}(?:时|情况下)/,
+  /(?:^|[。；;\n])\s*(?:仅|只)(?:当|在|对|限|用于)|只在[^。\n]{0,30}(?:时|下)/,
+  /\b(?:when|if|only when|whenever|for tasks?|applies when|use (?:this|only) when)\b/i,
+  /适用(?:场景|任务|范围|于)|触发条件|相关任务|任务类型|任务分类|代码改动|问题排查|SQL\s*优化|软件测试|前端页面|需求拆分|数据修复|DDL/,
+]
+const IMPORT_L0_CUES = [
+  /(?:所有|一切|每次|始终|普遍|通用|全局)[^。\n]{0,12}(?:任务|对话|回复|回答|请求|会话|规则|场景)?/,
+  /输出语言|回复语言|先理解|最小改动|基础规则|通用准则|全局规则|核心原则|工作准则/,
+  /\b(?:always|default|global|all responses|general)\b/i,
+]
+
+function importFileBaseName(fileName) {
+  return String(fileName ?? '').replaceAll('\\', '/').split('/').pop().trim()
+}
+
+function importFileStem(fileName) {
+  const base = importFileBaseName(fileName)
+  return base.replace(/\.[^.]+$/, '') || base
+}
+
+function importFileKind(fileName) {
+  const base = importFileBaseName(fileName).toLowerCase()
+  if (base.endsWith('.json')) return 'json'
+  if (base.endsWith('.yaml') || base.endsWith('.yml')) return 'yaml'
+  if (base.endsWith('.mdc')) return 'mdc'
+  if (['.md', '.markdown', '.txt', '.cursorrules', '.windsurfrules', '.clinerules'].some(ext => base.endsWith(ext))) return 'markdown'
+  return null
+}
+
+function importTextPreviewTitle(title, fallback) {
+  const text = String(title ?? '').trim()
+  if (text && text !== '原有规则') return text.slice(0, 120)
+  return String(fallback ?? '导入规则').slice(0, 120)
+}
+
+function importTextBlocks(text, fallbackTitle) {
+  return splitLegacyRules(text).map(block => ({
+    title: importTextPreviewTitle(block.title, fallbackTitle),
+    content: block.content,
+  }))
+}
+
+function importRuleTitleFromContent(content, fallback) {
+  for (const rawLine of String(content ?? '').split('\n')) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const heading = /^#{1,6}[ \t]+(.+?)[ \t]*#*$/.exec(line)
+    if (heading) return heading[1].trim().slice(0, 120)
+    const plain = line.replace(/^[-*+][ \t]+/, '').replace(/^\d+[.)][ \t]+/, '').trim()
+    if (plain) return plain.slice(0, 80)
+  }
+  return String(fallback ?? '导入规则').slice(0, 120)
+}
+
+function importFirstString(record, fields) {
+  for (const field of fields) {
+    const value = record?.[field]
+    if (typeof value === 'string' && value.trim() !== '') return value.trim()
+  }
+  return ''
+}
+
+function importSourceLevel(value) {
+  const level = typeof value === 'string' ? value.trim().toUpperCase() : ''
+  return level === 'L0' || level === 'L1' ? level : ''
+}
+
+function importMetaValue(value) {
+  if (Array.isArray(value)) return value.map(importMetaValue).filter(Boolean).join(', ')
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value.trim()
+  if (typeof value === 'boolean' || typeof value === 'number') return String(value)
+  return JSON.stringify(value)
+}
+
+function splitMdcFrontMatter(source) {
+  const text = String(source ?? '').replace(/^\uFEFF/, '').replaceAll('\r\n', '\n')
+  const matched = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text)
+  if (!matched) return { body: text, meta: null }
+  let meta
+  try {
+    meta = parseYaml(matched[1])
+  } catch (error) {
+    fail(`.mdc frontmatter 解析失败：${error?.message ?? error}`)
+  }
+  return { body: text.slice(matched[0].length).trim(), meta: isRecord(meta) ? meta : {} }
+}
+
+/** 按规则内容做可解释的本地初筛；结果只是预览建议，用户可逐条修改。 */
+export function recommendImportLevel(rule, context = {}) {
+  const sourceLevel = importSourceLevel(rule?.sourceLevel)
+  if (sourceLevel !== '') return { level: sourceLevel, reason: `原文件标注 level 为 ${sourceLevel}` }
+  if (context.kind === 'mdc' && isRecord(context.frontmatter)) {
+    const frontmatter = context.frontmatter
+    if (frontmatter.alwaysApply === true || String(frontmatter.alwaysApply).toLowerCase() === 'true') {
+      return { level: 'L0', reason: 'Cursor frontmatter 声明 alwaysApply: true（始终生效）' }
+    }
+    if (frontmatter.alwaysApply === false || String(frontmatter.alwaysApply).toLowerCase() === 'false') {
+      return { level: 'L1', reason: 'Cursor frontmatter 声明 alwaysApply: false（按任务情境加载）' }
+    }
+    if (importMetaValue(frontmatter.globs) !== '') {
+      return { level: 'L1', reason: 'Cursor frontmatter 指定 globs（限定适用场景）' }
+    }
+    if (importMetaValue(frontmatter.description) !== '') {
+      return { level: 'L1', reason: 'Cursor frontmatter 以 description 描述适用情境' }
+    }
+  }
+  const text = `${rule?.title ?? ''}\n${rule?.content ?? ''}`
+  const l1Hits = IMPORT_L1_CUES.filter(pattern => pattern.test(text)).length
+  const l0Hits = IMPORT_L0_CUES.filter(pattern => pattern.test(text)).length
+  if (l1Hits > l0Hits) return { level: 'L1', reason: '内容包含任务限定或适用场景表述，推荐 L1' }
+  if (l0Hits > 0) return { level: 'L0', reason: '内容为通用约束表述，推荐 L0' }
+  return { level: 'L0', reason: '未发现明确的任务限定，默认推荐 L0' }
+}
+
+function extractGenericImportRules(value, fileName) {
+  const candidates = []
+  const fallbackTitle = importFileStem(fileName) || '导入规则'
+
+  function pushText(text, titleHint) {
+    if (typeof text !== 'string' || text.trim() === '') return
+    for (const block of importTextBlocks(text, titleHint || fallbackTitle)) candidates.push(block)
+  }
+
+  function pushObject(record, titleHint) {
+    const content = importFirstString(record, IMPORT_RULE_CONTENT_FIELDS)
+    if (!content) return false
+    const title = importFirstString(record, IMPORT_RULE_TITLE_FIELDS) || titleHint || importRuleTitleFromContent(content, fallbackTitle)
+    candidates.push({
+      title: title.slice(0, 120),
+      content,
+      sourceLevel: importSourceLevel(record.level),
+    })
+    return true
+  }
+
+  function visit(node, hint, depth) {
+    if (depth > 5 || node === null || node === undefined) return
+    if (typeof node === 'string') {
+      pushText(node, hint)
+      return
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, hint, depth + 1)
+      return
+    }
+    if (!isRecord(node)) return
+    if (Object.prototype.hasOwnProperty.call(node, 'rules')) {
+      visit(node.rules, hint, depth + 1)
+      return
+    }
+    if (Array.isArray(node.items)) {
+      visit(node.items, hint, depth + 1)
+      return
+    }
+    if (Array.isArray(node.categories)) {
+      const before = candidates.length
+      for (const category of node.categories) {
+        if (isRecord(category) && Array.isArray(category.rules)) {
+          visit(category.rules, typeof category.name === 'string' ? category.name : hint, depth + 1)
+        }
+      }
+      if (candidates.length > before) return
+    }
+    if (pushObject(node, hint)) return
+    const entries = Object.entries(node)
+    if (entries.length > 0 && entries.every(([, entry]) => typeof entry === 'string')) {
+      for (const [key, content] of entries) pushText(content, key)
+      return
+    }
+    for (const [key, entry] of entries) {
+      if (Array.isArray(entry)) visit(entry, key, depth + 1)
+    }
+  }
+
+  visit(value, undefined, 0)
+  if (candidates.length === 0) fail('没有从文件内容中识别到规则；请检查是否包含 title/content 或 rules 数组等通用结构')
+  if (candidates.length > IMPORT_RULE_LIMIT) fail(`可导入的规则超过上限（${IMPORT_RULE_LIMIT}）`)
+  return candidates
+}
+
+function importDefaultCategory(categories) {
+  const existing = Array.isArray(categories)
+    ? categories.find(category => category?.name === IMPORT_DEFAULT_CATEGORY_NAME || category?.id === 'imported-rules')
+    : null
+  if (existing) {
+    return {
+      id: existing.id,
+      name: existing.name,
+      description: existing.description ?? '',
+      examples: existing.examples ?? '',
+    }
+  }
+  const ids = new Set((Array.isArray(categories) ? categories : []).map(category => category?.id).filter(Boolean))
+  let id = 'imported-rules'
+  for (let suffix = 2; ids.has(id); suffix += 1) id = `imported-rules-${suffix}`
+  return { id, name: IMPORT_DEFAULT_CATEGORY_NAME, description: '从外部文件导入的规则', examples: '' }
+}
+
+function buildExternalImportPreview({ fileName, sourceKind, sourceLabel, blocks, meta, notes, categories }) {
+  const defaultCategory = importDefaultCategory(categories)
+  const recommendations = {}
+  const rules = blocks.map((block, index) => {
+    const recommendation = recommendImportLevel(block, meta)
+    const id = `rule-${createHash('sha1').update(`${fileName}\n${index}\n${block.title}\n${block.content}`).digest('hex').slice(0, 12)}`
+    recommendations[id] = recommendation
+    return {
+      id,
+      number: index + 1,
+      title: block.title,
+      content: block.content,
+      level: recommendation.level,
+      categoryId: recommendation.level === 'L1' ? defaultCategory.id : null,
+      sourceFile: importFileBaseName(fileName),
+    }
+  })
+  const hasRecommendedL1 = rules.some(rule => rule.level === 'L1')
+  const data = normalizeRuleImport({
+    format: RULE_EXPORT_FORMAT,
+    version: RULE_EXPORT_VERSION,
+    categories: hasRecommendedL1 ? [defaultCategory] : [],
+    rules,
+    nextNumber: rules.length + 1,
+  })
+  return {
+    sourceKind,
+    sourceLabel,
+    data,
+    recommendations,
+    defaultCategory,
+    notes: Array.isArray(notes) ? notes : [],
+  }
+}
+
+function buildNativeImportPreview(payload, fileName) {
+  const normalized = normalizeRuleImport(payload)
+  const exportedAt = typeof payload?.exportedAt === 'string' ? payload.exportedAt : undefined
+  return {
+    sourceKind: 'plugin-export',
+    sourceLabel: 'dsh-rule-context 导出 JSON',
+    data: { ...normalized, ...(exportedAt ? { exportedAt } : {}) },
+    recommendations: {},
+    defaultCategory: null,
+    notes: [],
+  }
+}
+
+/** 解析工具栏“导入规则”的文件文本，返回可直接预览/提交的规则库数据。 */
+export function parseRuleImportFile({ fileName, text, categories = [] } = {}) {
+  const source = String(text ?? '').replace(/^\uFEFF/, '')
+  if (source.trim() === '') fail('导入文件内容为空')
+  const kind = importFileKind(fileName)
+  if (kind === null) fail('不支持的文件类型；支持 .json、.yaml、.yml、.md、.markdown、.txt、.mdc、.cursorrules、.windsurfrules、.clinerules')
+
+  if (kind === 'json') {
+    let parsed
+    try {
+      parsed = JSON.parse(source)
+    } catch (error) {
+      fail(`文件不是有效的 JSON：${error?.message ?? error}`)
+    }
+    try {
+      return buildNativeImportPreview(parsed, fileName)
+    } catch (error) {
+      if (isRecord(parsed) && parsed.format === RULE_EXPORT_FORMAT) throw error
+    }
+    const blocks = extractGenericImportRules(parsed, fileName)
+    return buildExternalImportPreview({
+      fileName,
+      sourceKind: 'json',
+      sourceLabel: '通用 JSON',
+      blocks,
+      meta: {},
+      notes: [`按通用 JSON 结构识别出 ${blocks.length} 条规则`],
+      categories,
+    })
+  }
+
+  if (kind === 'yaml') {
+    let parsed
+    try {
+      parsed = parseYaml(source)
+    } catch (error) {
+      fail(`YAML 解析失败：${error?.message ?? error}`)
+    }
+    const blocks = extractGenericImportRules(parsed, fileName)
+    return buildExternalImportPreview({
+      fileName,
+      sourceKind: 'yaml',
+      sourceLabel: 'YAML',
+      blocks,
+      meta: {},
+      notes: [`按通用 YAML 规则结构识别出 ${blocks.length} 条规则`],
+      categories,
+    })
+  }
+
+  if (kind === 'mdc') {
+    const { body, meta } = splitMdcFrontMatter(source)
+    if (body.trim() === '') fail('.mdc 文件没有可导入的规则正文')
+    const description = typeof meta?.description === 'string' ? meta.description.trim() : ''
+    const blocks = importTextBlocks(body, description || importFileStem(fileName))
+    const notes = []
+    if (description) notes.push(`description：${description}`)
+    if (meta && meta.globs !== undefined) notes.push(`globs：${importMetaValue(meta.globs)}`)
+    if (meta && meta.alwaysApply !== undefined) notes.push(`alwaysApply：${importMetaValue(meta.alwaysApply)}`)
+    return buildExternalImportPreview({
+      fileName,
+      sourceKind: 'mdc',
+      sourceLabel: 'Cursor .mdc',
+      blocks,
+      meta: { kind: 'mdc', frontmatter: meta ?? {} },
+      notes,
+      categories,
+    })
+  }
+
+  const blocks = importTextBlocks(source, importFileStem(fileName))
+  return buildExternalImportPreview({
+    fileName,
+    sourceKind: 'markdown',
+    sourceLabel: 'Markdown / 纯文本',
+    blocks,
+    meta: {},
+    notes: [`按 Markdown / 纯文本标题切块识别出 ${blocks.length} 条规则`],
+    categories,
+  })
+}
+
+/** 把项目级候选文件合并为一次导入预览；正文来自传入文件，调用方负责只读读取。 */
+export function buildProjectImportPreview({ files, categories = [] } = {}) {
+  if (!Array.isArray(files) || files.length === 0) fail('没有选择项目级候选指令文件')
+  const rules = []
+  const mergedCategories = new Map()
+  const recommendations = {}
+  const seenFiles = new Set()
+  let defaultCategory = null
+  let nextNumber = 1
+  for (const file of files) {
+    const relative = String(file?.relative ?? '').replaceAll('\\', '/')
+    if (relative === '' || seenFiles.has(relative)) continue
+    seenFiles.add(relative)
+    const preview = parseRuleImportFile({ fileName: relative, text: file?.content, categories })
+    if (!defaultCategory) defaultCategory = preview.defaultCategory
+    for (const category of preview.data.categories) mergedCategories.set(category.id, category)
+    for (const rule of preview.data.rules) {
+      rules.push({
+        ...rule,
+        number: nextNumber,
+        title: `${relative} · ${rule.title}`,
+        sourceFile: relative,
+      })
+      if (preview.recommendations[rule.id]) recommendations[rule.id] = preview.recommendations[rule.id]
+      nextNumber += 1
+    }
+  }
+  if (rules.length === 0) fail('所选项目级候选文件没有可导入的规则')
+  const data = normalizeRuleImport({
+    format: RULE_EXPORT_FORMAT,
+    version: RULE_EXPORT_VERSION,
+    categories: [...mergedCategories.values()],
+    rules,
+    nextNumber,
+  })
+  return {
+    sourceKind: 'project-candidate',
+    sourceLabel: '项目级候选指令文件',
+    data,
+    recommendations,
+    defaultCategory: defaultCategory ?? importDefaultCategory(categories),
+    notes: [`已合并 ${seenFiles.size} 个候选文件，按 Markdown 标题切块识别出 ${rules.length} 条规则`],
+  }
 }
 
 async function readInitState() {
@@ -1637,6 +2016,7 @@ async function handleRequestScoped(ctx, req, res) {
       const action = await readJsonBody(req)
       const current = await readStore()
       let next
+      let importPreview
       if (action?.action === 'analysis.start') {
         assertExpectedRevision(current, action.expectedRevision)
         await startAnalysis(ctx, current)
@@ -1693,6 +2073,28 @@ async function handleRequestScoped(ctx, req, res) {
         next = applyRuleImport(current, action.data, action.mode)
         await recordHistory(current, action, `导入规则文件（${action.mode === 'merge' ? '合并追加' : '整库替换'}）`)
         await saveStore(next)
+      } else if (action?.action === 'rule.import.preview') {
+        if (typeof action.text !== 'string') fail('缺少待解析的导入文件文本')
+        if (typeof action.fileName !== 'string' || action.fileName.trim() === '') fail('缺少导入文件名')
+        importPreview = parseRuleImportFile({ fileName: action.fileName, text: action.text, categories: current.categories })
+        next = current
+      } else if (action?.action === 'project.import.preview') {
+        if (currentScope().kind !== 'project') fail('项目级候选文件只能在项目级作用域导入', 400)
+        const candidates = await scanInstructionCandidates(currentScope().workspacePath)
+        const picked = Array.isArray(action.files) && action.files.length > 0
+          ? new Set(action.files.map(item => String(item).replaceAll('\\', '/')))
+          : null
+        const alreadyImported = new Set(Array.isArray(current.sources) ? current.sources : [])
+        const selected = (picked ? candidates.filter(item => picked.has(item.relative)) : candidates)
+          .filter(item => !alreadyImported.has(item.relative))
+        if (selected.length === 0) fail('所选的候选文件已经导入或不存在', 404)
+        const files = []
+        for (const item of selected) {
+          try { files.push({ relative: item.relative, content: await readFile(item.absolute, 'utf8') }) } catch { /* 跳过已不可读文件 */ }
+        }
+        if (files.length === 0) fail('没有读取到可导入的项目级指令文件', 404)
+        importPreview = buildProjectImportPreview({ files, categories: current.categories })
+        next = current
       } else if (action?.action === 'project.import') {
         if (currentScope().kind !== 'project') fail('项目级候选文件只能在项目级作用域导入', 400)
         assertExpectedRevision(current, action.expectedRevision)
@@ -1710,6 +2112,27 @@ async function handleRequestScoped(ctx, req, res) {
         next = applyProjectImport(current, imported)
         await recordHistory(current, action, `导入项目级规则：${imported.map(item => item.relative).join('、')}`)
         await saveStore(next)
+      } else if (action?.action === 'project.import.confirm') {
+        if (currentScope().kind !== 'project') fail('项目级候选文件只能在项目级作用域导入', 400)
+        assertExpectedRevision(current, action.expectedRevision)
+        const candidates = await scanInstructionCandidates(currentScope().workspacePath)
+        const picked = Array.isArray(action.files) && action.files.length > 0
+          ? new Set(action.files.map(item => String(item).replaceAll('\\', '/')))
+          : null
+        if (!picked) fail('缺少要导入的项目级候选文件')
+        const alreadyImported = new Set(Array.isArray(current.sources) ? current.sources : [])
+        const selected = candidates.filter(item => picked.has(item.relative) && !alreadyImported.has(item.relative))
+        if (selected.length === 0) fail('所选的候选文件已经导入或不存在', 404)
+        const selectedNames = new Set(selected.map(item => item.relative))
+        const incoming = normalizeRuleImport(action.data)
+        if (incoming.rules.length === 0) fail('没有可导入的项目级规则')
+        for (const rule of incoming.rules) {
+          if (!selectedNames.has(rule.sourceFile)) fail('导入数据包含未选择的项目级候选文件', 400)
+        }
+        next = applyRuleImport(current, incoming, 'merge')
+        next.sources = [...new Set([...(Array.isArray(current.sources) ? current.sources : []), ...selectedNames])]
+        await recordHistory(current, action, `导入项目级规则：${[...selectedNames].join('、')}`)
+        await saveStore(next)
       } else {
         assertExpectedRevision(current, action?.expectedRevision)
         next = applyAction(current, action)
@@ -1724,6 +2147,7 @@ async function handleRequestScoped(ctx, req, res) {
         history: await readHistory(),
         analysis: analysisPublic(analysis),
         quickCheck: quickCheck(next),
+        ...(importPreview ? { importPreview } : {}),
       })
     }
     res.setHeader('allow', 'GET, POST')
