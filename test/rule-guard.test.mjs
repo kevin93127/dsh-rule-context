@@ -239,7 +239,11 @@ test('skill 目录核验门禁：使用会话提供的 skill-catalog，要求逐
   await handlers['tools/post-execute'](
     { agent, name: 'skill', arguments: { name: 'skill-alpha' } }, { isError: false }, async () => ({ kind: 'accept' }),
   )
+  assert.equal(T.routeStateFor(agent).routed, false)
+  assert.equal(T.routeStateFor(agent).routeStaleReason, 'skill-loaded')
+  assert.equal(T.routeStateFor(agent).skillReviewed, false)
   await reviewTool.execute({ reviewed: ['skill-alpha', 'skill-beta'], selected: ['skill-alpha'] }, { agent })
+  await loadTool.execute({ categories: [] }, { agent })
   const allowedAgain = await handlers['tools/pre-execute'](
     { agent, name: 'apply_patch', arguments: {}, signal: new AbortController().signal }, allow,
   )
@@ -400,3 +404,48 @@ test('一键解析闭环：复述上轮仍存在/已解决 finding，并校验�
   })
   assert.deepEqual(withUnresolved.unresolved, [{ findingId: 'F2', reason: '涉及业务权限选择，需用户确认' }])
 })
+
+test('插件内置 L0 范围变化规则；加载新 skill 或 20 次工具调用后路由失效并需重新加载', () => withHome(async () => {
+  const compiled = T.compileAgents({ categories: [], rules: [{ number: 1, level: 'L0', title: '自定义规则', content: '内容' }] })
+  assert.match(compiled, /插件内置规则：执行范围变化时重新路由/)
+  assert.match(compiled, /不得以开工时已加载过某个分类为由/)
+
+  const { handlers, tools } = makeCtx()
+  const loadTool = tools.find(tool => tool.name === 'rule_context_load')
+  const agent = { id: 'guard-agent-refresh', session: { id: 'guard-agent-refresh', header: {} } }
+  await handlers['agent/pre-step']({
+    agent, turn: 1, step: 1, signal: { aborted: false }, messages: [userMessage('开始处理')],
+  }, makeDecision)
+  await loadTool.execute({ categories: [] }, { agent })
+  assert.equal(T.routeStateFor(agent).routed, true)
+  for (let index = 0; index < T.ROUTE_REFRESH_TOOL_CALLS; index += 1) {
+    await handlers['tools/post-execute'](
+      { agent, name: 'read', arguments: {} }, { isError: false }, async () => ({ kind: 'accept' }),
+    )
+  }
+  assert.equal(T.routeStateFor(agent).routed, false)
+  assert.equal(T.routeStateFor(agent).routeStaleReason, 'periodic')
+  const refreshed = await handlers['agent/pre-step']({
+    agent, turn: 1, step: 2, signal: { aborted: false }, messages: [],
+  }, makeDecision)
+  assert.match(refreshed.messages.at(-1).content[0].text, /路由复核/)
+  const blocked = await handlers['tools/pre-execute'](
+    { agent, name: 'edit', arguments: {}, signal: new AbortController().signal }, allow,
+  )
+  assert.equal(blocked.kind, 'deny')
+  assert.match(blocked.reason, /20 次工具调用/)
+  await loadTool.execute({ categories: [] }, { agent })
+  assert.equal(T.routeStateFor(agent).routed, true)
+
+  await handlers['tools/post-execute'](
+    { agent, name: 'skill', arguments: { name: 'new-skill' } }, { isError: false }, async () => ({ kind: 'accept' }),
+  )
+  assert.equal(T.routeStateFor(agent).routed, false)
+  assert.equal(T.routeStateFor(agent).routeStaleReason, 'skill-loaded')
+  assert.equal(T.routeStateFor(agent).skillReviewed, false)
+  const skillBlocked = await handlers['tools/pre-execute'](
+    { agent, name: 'edit', arguments: {}, signal: new AbortController().signal }, allow,
+  )
+  assert.equal(skillBlocked.kind, 'deny')
+  assert.match(skillBlocked.reason, /加载了新的 skill/)
+}))

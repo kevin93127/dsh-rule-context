@@ -97,6 +97,8 @@ dsh plugin --profile <profile> add dsh-rule-context
 ## 路由检查与执行门禁
 
 - 每收到新用户消息，插件在 `agent/pre-step` 注入一次**不依赖分类名的通用路由提醒**：按当前 L0 的「任务分类路由」调用 `rule_context_load`；确实没有适用 L1 时调用 `rule_context_load({ "categories": [] })` 记录空路由。
+- 插件生成的 L0 底座中内置一条「执行范围变化时重新路由」通用规则：进入新的业务领域/模块、文件类型、数据源或操作类型，或用户目标扩大/改变时，在新增范围内继续写入或构建前必须重新对照分类路由；它随插件升级自动进入每次生成的 `AGENTS.md`，不写入用户的 `rules.json` 数据。
+- 同一条用户消息内，成功加载**新的 skill** 后，或距上次 `rule_context_load` 已连续执行 **20 次工具调用**后，旧路由会自动失效并重置 skill 核验状态；`agent/pre-step` 会注入「路由复核」提醒，下一次写入/构建必须先重新调用 `rule_context_load` 并按要求重新核验 skill。无需重新设置分类名或关键词。
 - 在完成本轮路由前，`tools/pre-execute` 会拦截 `edit`、`apply_patch`、`write`、`rule_context_edit` 与常见构建/测试命令（如 `dotnet build`、`npm test`、`pnpm build`）；只读工具不受影响。
 - 插件也会捕获宿主发来的 `skill-catalog` 消息，把当前可见 skill 名称存入本轮状态；完成路由后还须调用 `rule_context_skill_review` 提交 `reviewed`（必须覆盖全部可见 skill 名称）与 `selected`（必须是已通过 `skill` 工具成功加载的子集，可以为空）。这条规则只依赖宿主实际提供的目录，不预设任何 skill 名。
 - 纯继续/确认消息（如「继续」「好的，继续」「continue」，整句匹配且不带新任务内容）会继承上一轮的路由、skill 核验与确认状态，不重新注入提醒；带新内容的「继续，但把菜单也补上」仍照常重置并重新核验。

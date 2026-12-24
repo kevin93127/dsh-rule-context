@@ -37,6 +37,13 @@ const INSTRUCTION_FILES = new Set(['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 
 const SKIPPED_DIRECTORIES = new Set(['.git', 'node_modules', '.venv', 'venv', 'dist', 'build', '.next', 'out', 'coverage', 'target', 'obj', 'bin'])
 const RULE_GUARD_ACTIONS = new Set(['edit', 'build'])
 const RULE_GUARD_EDIT_TOOLS = new Set(['edit', 'apply_patch', 'write', 'rule_context_edit'])
+const ROUTE_REFRESH_TOOL_CALLS = 20
+const BUILTIN_SCOPE_ROUTING_TITLE = '插件内置规则：执行范围变化时重新路由（强制）'
+const BUILTIN_SCOPE_ROUTING_RULE = [
+  '- 任务执行中出现新的业务领域、模块、文件类型、数据源或操作类型，或用户目标、范围扩大或改变时，在继续写入、修改数据或构建验证前，必须重新对照当前「任务分类路由」，按新增范围判断分类并调用 `rule_context_load` 补载命中的 L1；没有适用 L1 时调用 `rule_context_load({ "categories": [] })` 并说明。',
+  '- 不得以开工时已加载过某个分类为由，直接沿用旧判断处理新增范围；重新判断时同时逐项核对当前可见的 skill 目录。',
+  '- 插件在成功加载新 skill、或距上次路由达到复核阈值后，会把旧路由视为过期；写入/构建前按提示重新调用 `rule_context_load`。',
+].join('\n')
 const BUILD_OR_TEST_COMMAND = /(?:^|[\n;&|])\s*\(?\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:dotnet\s+(?:build|test|publish)|msbuild\b|npm\s+(?:run\s+)?(?:build|test)|pnpm\s+(?:run\s+)?(?:build|test)|yarn\s+(?:run\s+)?(?:build|test)|bun\s+(?:run\s+)?(?:build|test)|npx\s+(?:tsc|vue-tsc|vite\s+build|jest|vitest)|tsc\b|vue-tsc\b|vite\s+build|jest\b|vitest\b|pytest\b|go\s+(?:build|test)|cargo\s+(?:build|test)|mvn\s+(?:test|package|verify)|gradlew?\s+(?:build|test)|make(?:\s|$))/i
 
 function dshHome() {
@@ -118,6 +125,7 @@ export function compileAgents(doc) {
     '',
     '未命中任何分类时，仅遵守本底座；不要一次加载全部 L1。',
   ]
+  if (!project) lines.push('', `## ${BUILTIN_SCOPE_ROUTING_TITLE}`, '', BUILTIN_SCOPE_ROUTING_RULE)
   for (const rule of l0) {
     lines.push('', `## ${rule.number}. ${rule.title}`, '', String(rule.content ?? '').trim())
   }
@@ -192,6 +200,7 @@ function routeStateFor(agent) {
     state = {
       turn: null, routed: false, confirmed: false, needsEdit: false, needsBuild: false,
       availableSkills: [], skillReviewed: false, skillSelection: [], loadedSkills: new Set(),
+      toolCallsSinceRoute: 0, routeStaleReason: null, routeStaleNotified: false,
     }
     routeGuards.set(key, state)
   }
@@ -287,6 +296,31 @@ function routeReminderMessage(availableSkills = []) {
   }
 }
 
+function routeRefreshReminderText(reason, availableSkills = []) {
+  const why = reason === 'skill-loaded'
+    ? '刚刚成功加载了新的 skill，任务范围可能已扩展'
+    : `距上次路由后已连续执行 ${ROUTE_REFRESH_TOOL_CALLS} 次工具调用，任务范围可能已扩展`
+  const lines = [
+    '<system-reminder>',
+    `rule-context 路由复核：${why}。请重新对照当前 L0 任务分类路由判断新增范围，并在写入类工具调用前调用 rule_context_load；没有适用 L1 时用 categories: [] 记录空路由，不要沿用旧分类判断。`,
+  ]
+  if (availableSkills.length > 0) {
+    lines.push(`同时重新逐项核对此刻可见的 ${availableSkills.length} 个 skill，命中项先调用 skill，再用 rule_context_skill_review 提交 reviewed 与 selected。`)
+  }
+  lines.push('</system-reminder>')
+  return lines.join('\n')
+}
+
+function routeRefreshReminderMessage(reason, availableSkills = []) {
+  const text = routeRefreshReminderText(reason, availableSkills)
+  return {
+    id: randomUUID(),
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: 'rule-context', form: 'snapshot', sections: [{ name: 'rule-context 路由复核', text }] },
+  }
+}
+
 /** 只依赖工具名与命令文本的门禁分类，不依赖任何分类 id 或业务关键词。 */
 export function isBuildOrTestCommand(command) {
   return BUILD_OR_TEST_COMMAND.test(String(command ?? ''))
@@ -319,6 +353,9 @@ function markRouteUsed(agent, doc, loadedCategoryIds) {
   const state = routeStateFor(agent)
   if (!state) return
   state.routed = true
+  state.toolCallsSinceRoute = 0
+  state.routeStaleReason = null
+  state.routeStaleNotified = false
   applyLoadedGuardRequirements(agent, doc, loadedCategoryIds)
 }
 
@@ -2731,10 +2768,18 @@ export function apply(ctx) {
             state.confirmed = false
             state.skillReviewed = false
             state.skillSelection = []
+            state.toolCallsSinceRoute = 0
+            state.routeStaleReason = null
+            state.routeStaleNotified = false
           }
           if (continuation) await recordGuardEvent(agent, 'continuation-reuse', {})
         }
         if (!continuation) extraMessages.push(routeReminderMessage(state?.availableSkills ?? []))
+      }
+      const refreshState = routeStateFor(agent)
+      if (refreshState?.turn !== null && refreshState?.routeStaleReason && !refreshState.routeStaleNotified) {
+        extraMessages.push(routeRefreshReminderMessage(refreshState.routeStaleReason, refreshState.availableSkills))
+        refreshState.routeStaleNotified = true
       }
     } catch (error) {
       ctx.logger?.warn?.(`rule-context: 记录本轮路由状态失败：${error?.message ?? error}`)
@@ -2766,9 +2811,14 @@ export function apply(ctx) {
     if (!state || state.turn === null || !guarded) return next()
     const blockers = []
     if (!state.routed) {
+      const staleReason = state.routeStaleReason === 'skill-loaded'
+        ? '刚刚成功加载了新的 skill，任务范围可能已扩展'
+        : state.routeStaleReason === 'periodic'
+          ? `距上一次路由后已连续执行 ${ROUTE_REFRESH_TOOL_CALLS} 次工具调用，任务范围可能已扩展`
+          : '收到新用户消息后还没有调用 rule_context_load'
       blockers.push({
         gate: 'route',
-        message: 'rule-context 路由门禁：收到新用户消息后还没有调用 rule_context_load。请先按当前 L0 任务分类路由判断本轮分类并调用 rule_context_load；如果确实没有适用 L1，请用 categories: [] 记录空路由。完成前不允许修改文件、修改规则或执行构建/测试命令。',
+        message: `rule-context 路由门禁：${staleReason}。请重新对照当前 L0 任务分类路由判断新增范围并调用 rule_context_load；如果确实没有适用 L1，请用 categories: [] 记录空路由。完成前不允许修改文件、修改规则或执行构建/测试命令。`,
       })
     }
     if (state.availableSkills.length > 0 && !state.skillReviewed) {
@@ -2802,16 +2852,40 @@ export function apply(ctx) {
   }, { prepend: true })
   ctx.on('tools/post-execute', async (exec, result, next) => {
     const state = exec?.agent === undefined ? null : routeGuards.get(routeAgentKey(exec.agent))
-    if (state && exec?.name === 'skill' && result?.isError !== true) {
-      const skillName = typeof exec.arguments?.name === 'string' ? exec.arguments.name : ''
-      if (skillName) {
-        state.loadedSkills.add(skillName)
-        await recordGuardEvent(exec.agent, 'skill-loaded', { skill: skillName })
+    if (state && state.turn !== null) {
+      if (state.routed && exec?.name === 'ask_user_question' && result?.isError !== true) {
+        state.confirmed = true
+        await recordGuardEvent(exec.agent, 'guard-confirmed', { via: 'ask_user_question' })
       }
-    }
-    if (state?.routed && exec?.name === 'ask_user_question' && result?.isError !== true) {
-      state.confirmed = true
-      await recordGuardEvent(exec.agent, 'guard-confirmed', { via: 'ask_user_question' })
+      if (exec?.name === 'skill' && result?.isError !== true) {
+        const skillName = typeof exec.arguments?.name === 'string' ? exec.arguments.name : ''
+        if (skillName) {
+          const isNewSkill = !state.loadedSkills.has(skillName)
+          state.loadedSkills.add(skillName)
+          await recordGuardEvent(exec.agent, 'skill-loaded', { skill: skillName })
+          if (isNewSkill) {
+            state.routed = false
+            state.routeStaleReason = 'skill-loaded'
+            state.routeStaleNotified = false
+            state.toolCallsSinceRoute = 0
+            state.skillReviewed = false
+            state.skillSelection = []
+            await recordGuardEvent(exec.agent, 'route-invalidated', { reason: 'skill-loaded', skill: skillName })
+          }
+        }
+      }
+      if (state.routed && exec?.name !== 'rule_context_load') {
+        state.toolCallsSinceRoute = (state.toolCallsSinceRoute ?? 0) + 1
+        if (state.toolCallsSinceRoute >= ROUTE_REFRESH_TOOL_CALLS) {
+          state.routed = false
+          state.routeStaleReason = 'periodic'
+          state.routeStaleNotified = false
+          state.toolCallsSinceRoute = 0
+          state.skillReviewed = false
+          state.skillSelection = []
+          await recordGuardEvent(exec.agent, 'route-invalidated', { reason: 'periodic' })
+        }
+      }
     }
     return next()
   })
@@ -2855,6 +2929,7 @@ export const __testing = {
   waitForStartupSync() { return startupSync },
   routeStateFor,
   isBuildOrTestCommand,
+  ROUTE_REFRESH_TOOL_CALLS,
   withScope(scope, fn) { return scopeStorage.run(scope, fn) },
   currentScope,
   workspaceKey,
