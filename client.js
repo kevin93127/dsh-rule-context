@@ -922,6 +922,55 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function GuardConfigDialog({ guardConfig, doc, busy, error, onClose, onSubmit }) {
+      const suggestions = Array.isArray(guardConfig?.suggestions) ? guardConfig.suggestions : []
+      const applied = Boolean(guardConfig?.appliedAt)
+      const currentRevision = Number.isFinite(doc?.revision) ? doc.revision : 0
+      const stale = !applied && Number.isFinite(guardConfig?.revision) && guardConfig.revision !== currentRevision
+      const canApply = !applied && !stale && suggestions.length > 0
+      const footer = canApply
+        ? [
+            h(Button, { key: "cancel", variant: "outline", onClick: () => { if (!busy) onClose() }, disabled: busy }, "取消"),
+            h(Button, {
+              key: "apply",
+              variant: "primary",
+              onClick: () => onSubmit({ action: "guardConfig.apply" }),
+              disabled: busy,
+            }, busy ? "应用中…" : "一键应用 " + suggestions.length + " 条建议"),
+          ]
+        : [h(Button, { key: "close", variant: "primary", onClick: () => { if (!busy) onClose() }, disabled: busy }, "关闭")]
+      return h(Modal, {
+        open: true,
+        onClose: () => { if (!busy) onClose() },
+        title: "工具义务配置建议",
+        closeLabel: "关闭",
+        className: "rcx-modal rcx-analysis-modal",
+        contentClassName: "rcx-modal-content",
+        footer,
+      },
+        h("div", { className: "rcx-form" },
+          applied
+            ? h("p", { className: "rcx-hint" }, "这份工具义务配置已于 " + formatTime(guardConfig.appliedAt) + " 应用，revision " + (guardConfig.appliedRevision ?? "?") + "。")
+            : (suggestions.length > 0
+                ? h("p", { className: "rcx-message" }, "以下建议由本次只读分析生成。点击「一键应用」后，会把 " + suggestions.length + " 条规则的 guard.obligations 写入当前规则库，revision 从 " + currentRevision + " 变为 " + (currentRevision + 1) + "；应用前的状态会记入「历史版本」，可以恢复。已有 confirmBefore 保留，已有 obligations 的规则不会被覆盖。")
+                : h("p", { className: "rcx-hint" }, "本次分析没有找到适合用现有 guard 能力稳定表达的硬性工具义务，因此没有可应用的配置。")),
+          guardConfig?.summary ? h("p", { className: "rcx-analysis-summary" }, "分析结论：" + guardConfig.summary) : null,
+          stale ? h("p", { className: "rcx-error", role: "alert" }, "规则已变更，这份建议对应旧 revision；请关闭后重新点击「一键配置工具义务」。") : null,
+          suggestions.length > 0
+            ? h("div", { className: "rcx-apply-list" },
+                suggestions.map((suggestion, index) => h("div", { className: "rcx-apply-change", key: "guard-suggestion-" + index },
+                  h("p", { className: "rcx-analysis-summary" }, (index + 1) + ". " + (suggestion.ruleNumber != null ? suggestion.ruleNumber + ". " : "") + (suggestion.ruleTitle || suggestion.ruleId) + " · " + suggestion.ruleId),
+                  h("p", { className: "rcx-help" }, "规则原文依据：" + suggestion.evidence),
+                  h("p", { className: "rcx-help" }, "配置理由：" + suggestion.reason),
+                  h("pre", { className: "rcx-diff" }, JSON.stringify(suggestion.obligations, null, 2)),
+                )),
+              )
+            : null,
+          error ? h("p", { className: "rcx-error", role: "alert" }, error) : null,
+        ),
+      )
+    }
+
     function AnalysisReportDialog({ analysis, doc, busy, error, onClose, onSubmit, onOpenDraft }) {
       const report = analysis?.report ?? {}
       const findings = Array.isArray(report.findings) ? report.findings : []
@@ -1106,9 +1155,11 @@ window.__ModuleLoader__.load({
       const [candidates, setCandidates] = useState([])
       const [pickedCandidates, setPickedCandidates] = useState(() => new Set())
       const [analysis, setAnalysis] = useState(null)
+      const [guardConfig, setGuardConfig] = useState(null)
       const [quickCheck, setQuickCheck] = useState(null)
       const [importError, setImportError] = useState("")
       const importInputRef = useRef(null)
+      const guardPreviewAutoRef = useRef(false)
 
       const reload = useCallback(async () => {
         setLoading(true)
@@ -1121,6 +1172,7 @@ window.__ModuleLoader__.load({
           if (Array.isArray(payload.workspaces)) setWorkspaces(payload.workspaces)
           setCandidates(Array.isArray(payload.candidates) ? payload.candidates : [])
           setAnalysis(payload.analysis ?? null)
+          setGuardConfig(payload.guardConfig ?? null)
           setQuickCheck(payload.quickCheck ?? null)
         } catch (err) {
           setLoadError(err.message || String(err))
@@ -1133,12 +1185,24 @@ window.__ModuleLoader__.load({
 
       const initializationPending = doc?.initialization?.status === "pending"
       const analysisRunning = analysis?.status === "running"
+      const guardConfigRunning = guardConfig?.status === "running"
       const analysisDraftPending = analysis?.status === "done" && Boolean(analysis.draftAt) && !analysis.draft
       useEffect(() => {
-        if (!initializationPending && !analysisRunning && !analysisDraftPending) return undefined
+        if (!initializationPending && !analysisRunning && !guardConfigRunning && !analysisDraftPending) return undefined
         const timer = setInterval(() => { void reload() }, 3000)
         return () => clearInterval(timer)
-      }, [initializationPending, analysisRunning, analysisDraftPending, reload])
+      }, [initializationPending, analysisRunning, guardConfigRunning, analysisDraftPending, reload])
+
+      useEffect(() => {
+        if (!guardPreviewAutoRef.current) return
+        if (guardConfig?.status === "done") {
+          guardPreviewAutoRef.current = false
+          setError("")
+          setDialog({ kind: "guard-config" })
+        } else if (guardConfig?.status === "failed") {
+          guardPreviewAutoRef.current = false
+        }
+      }, [guardConfig])
 
       useEffect(() => {
         if (!notice) return undefined
@@ -1157,10 +1221,12 @@ window.__ModuleLoader__.load({
           setPaths(payload.paths)
           setHistory(payload.history || [])
           setAnalysis(payload.analysis ?? null)
+          setGuardConfig(payload.guardConfig ?? null)
           setQuickCheck(payload.quickCheck ?? null)
           if (action?.action !== "analysis.draft") setDialog(null)
           setNotice(successText)
         } catch (err) {
+          if (action?.action === "guardConfig.start") guardPreviewAutoRef.current = false
           setError(err.message || String(err))
           if (err && err.status === 409) await reload()
         } finally {
@@ -1205,6 +1271,7 @@ window.__ModuleLoader__.load({
         setExpanded(new Set())
         setHistory([])
         setAnalysis(null)
+        setGuardConfig(null)
         setQuickCheck(null)
         setDialog(null)
         setQuery("")
@@ -1254,9 +1321,31 @@ window.__ModuleLoader__.load({
           }
           return "当前用户级规则库还是空的，还没有按 L0/L1 结构化的规则，一键解析暂不可用。请先完成初始化或手工新增 L0/L1 规则后再使用。"
         }
+        if (guardConfig?.status === "running") return "工具义务配置分析正在进行中，请等待完成或查看建议后再一键解析。"
         return ""
       }
       const analysisGate = analysisGateReason()
+
+      function guardConfigGateReason() {
+        if (doc.initialization?.status === "pending") {
+          return "规则初始化尚未完成，当前范围还没有结构化的 L0/L1 规则，一键配置工具义务暂不可用。请等待自动分类完成，或先取消自动分类后手工新增 L0/L1 规则。"
+        }
+        if (rules.length === 0) {
+          if (scope.kind === "project") {
+            const hasCandidates = candidates.some(item => !importedSources.has(item.relative))
+            return hasCandidates
+              ? "当前项目级规则库还是空的，还没有按 L0/L1 结构化的规则，一键配置工具义务暂不可用。请先在上方「项目级候选指令文件」中勾选文件并点击「预览并导入所选文件」，确认分级后再使用。"
+              : "当前项目级规则库还是空的，还没有按 L0/L1 结构化的规则，一键配置工具义务暂不可用。请先手工新增项目级 L0/L1 规则后再使用。"
+          }
+          return "当前用户级规则库还是空的，还没有按 L0/L1 结构化的规则，一键配置工具义务暂不可用。请先完成初始化或手工新增 L0/L1 规则后再使用。"
+        }
+        if (rules.every(rule => Array.isArray(rule?.guard?.obligations) && rule.guard.obligations.length > 0)) {
+          return "当前范围的所有规则都已有 guard.obligations，无需重复一键配置。"
+        }
+        if (analysis?.status === "running") return "规则解析正在进行中，请等待完成后再配置工具义务。"
+        return ""
+      }
+      const guardConfigGate = guardConfigGateReason()
 
       function toggleCandidate(relative) {
         setPickedCandidates(current => {
@@ -1537,6 +1626,43 @@ window.__ModuleLoader__.load({
         )
       }
 
+      function renderGuardConfig() {
+        if (!guardConfig) return null
+        const suggestions = Array.isArray(guardConfig.suggestions) ? guardConfig.suggestions : []
+        const applied = Boolean(guardConfig.appliedAt)
+        const stale = !applied && Number.isFinite(guardConfig.revision) && guardConfig.revision !== (Number.isFinite(doc.revision) ? doc.revision : 0)
+        const running = guardConfig.status === "running"
+        const statusName = applied ? "已应用" : running ? "进行中" : guardConfig.status === "done" ? "已完成" : guardConfig.status === "failed" ? "失败" : String(guardConfig.status || "未知")
+        const canOpenSession = typeof guardConfig.sessionId === "string" && guardConfig.sessionId.length > 0
+        const openSession = () => {
+          if (clientContext?.uiWorkspace?.openSession && canOpenSession) clientContext.uiWorkspace.openSession(guardConfig.sessionId)
+        }
+        return h("div", { className: "rcx-card rcx-analysis", role: "region", "aria-label": "工具义务配置" },
+          h("div", { className: "rcx-analysis-head" },
+            h("h3", { className: "rcx-analysis-title" }, "工具义务配置 · " + statusName),
+            h("span", { className: "rcx-count" }, "revision " + guardConfig.revision),
+            stale ? h("span", { className: "rcx-tag rcx-budget-over" }, "已过期") : null,
+            suggestions.length > 0 ? h("span", { className: "rcx-tag" }, "建议 " + suggestions.length + " 条") : null,
+            h("div", { className: "rcx-analysis-head-actions" },
+              guardConfig.status === "done"
+                ? h(Button, { size: "sm", variant: "primary", onClick: () => openDialog({ kind: "guard-config" }) }, applied ? "查看已应用建议" : suggestions.length > 0 ? "查看配置建议" : "查看结果")
+                : null,
+              canOpenSession ? h(Button, { size: "sm", variant: "outline", onClick: openSession }, "查看分析会话") : null,
+            ),
+          ),
+          running ? h("p", { className: "rcx-desc" }, "已创建一个新的本地分析会话，正在根据规则正文生成工具义务建议。完成后会自动打开预览；也可以稍后回来查看。") : null,
+          guardConfig.status === "failed" ? h("p", { className: "rcx-error", role: "alert" }, guardConfig.error || "工具义务配置分析失败，请重新点击「一键配置工具义务」。") : null,
+          applied ? h("p", { className: "rcx-hint" }, "已应用工具义务配置，revision " + (guardConfig.appliedRevision ?? "?") + "。") : null,
+          stale ? h("p", { className: "rcx-hint" }, "规则已变更，这份建议对应旧 revision，请重新点击「一键配置工具义务」。") : null,
+          guardConfig.status === "done" && !applied && !stale && suggestions.length === 0
+            ? h("p", { className: "rcx-hint" }, "本次分析没有找到适合用现有 guard 能力稳定表达的硬性工具义务，没有可应用的配置。")
+            : null,
+          guardConfig.status === "done" && !applied && !stale && suggestions.length > 0
+            ? h("p", { className: "rcx-hint" }, "已生成 " + suggestions.length + " 条规则的义务建议。请先查看配置建议并预览，再点击「一键应用」；不会自动静默修改规则。")
+            : null,
+        )
+      }
+
       function renderQuickCheck() {
         if (!quickCheck) return null
         const issues = Array.isArray(quickCheck.issues) ? quickCheck.issues : []
@@ -1557,6 +1683,7 @@ window.__ModuleLoader__.load({
         else if (dialog.kind === "history") activeDialog = h(HistoryDialog, { ...common, history, currentRevision: Number.isFinite(doc.revision) ? doc.revision : 0, key: "history" })
         else if (dialog.kind === "analysis-report") activeDialog = h(AnalysisReportDialog, { ...common, analysis, doc, onOpenDraft: () => openDialog({ kind: "analysis-apply" }), key: "analysis-report" })
         else if (dialog.kind === "analysis-apply") activeDialog = h(AnalysisApplyDialog, { ...common, analysis, doc, key: "analysis-apply" })
+        else if (dialog.kind === "guard-config") activeDialog = h(GuardConfigDialog, { ...common, guardConfig, doc, key: "guard-config" })
         else if (dialog.kind === "rule-import") activeDialog = h(ImportRulesDialog, { ...common, dialog, key: "rule-import" })
       }
 
@@ -1637,6 +1764,7 @@ window.__ModuleLoader__.load({
             notice ? h("span", { className: "rcx-notice", role: "status" }, notice) : null,
           ),
           renderAnalysis(),
+          renderGuardConfig(),
           renderQuickCheck(),
           h("div", { className: "rcx-tabs", role: "tablist", "aria-label": "规则分级" },
             h("button", { type: "button", role: "tab", "aria-selected": tab === "L0", "data-active": tab === "L0", className: "rcx-tab", onClick: () => setTab("L0") }, "L0 规则底座"),
@@ -1655,11 +1783,21 @@ window.__ModuleLoader__.load({
             h(Button, {
               size: "sm",
               variant: "outline",
-              disabled: busy || analysis?.status === "running" || Boolean(analysisGate),
-              title: analysisGate || undefined,
+              disabled: busy || analysis?.status === "running" || guardConfigRunning || Boolean(analysisGate),
+              title: analysisGate || (guardConfigRunning ? "工具义务配置分析正在进行中，请等待完成后再一键解析。" : undefined),
               "aria-describedby": analysisGate ? "rcx-analysis-gate" : undefined,
               onClick: () => { void submitAction({ action: "analysis.start" }, "已发起规则解析会话") },
             }, analysis?.status === "running" ? "解析中…" : "一键解析"),
+            h(Button, {
+              size: "sm",
+              variant: "outline",
+              disabled: busy || guardConfigRunning || Boolean(guardConfigGate),
+              title: guardConfigGate || undefined,
+              onClick: () => {
+                guardPreviewAutoRef.current = true
+                void submitAction({ action: "guardConfig.start" }, "已发起工具义务配置分析")
+              },
+            }, guardConfigRunning ? "配置分析中…" : "一键配置工具义务"),
             h(Button, { size: "sm", variant: "outline", onClick: () => openDialog({ kind: "history" }) }, "历史版本 · revision " + (Number.isFinite(doc.revision) ? doc.revision : 0)),
             h(Button, { size: "sm", variant: "outline", disabled: busy, onClick: exportRules }, "导出规则"),
             h(Button, {

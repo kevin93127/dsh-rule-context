@@ -392,3 +392,159 @@ test('已收敛报告不得再生成优化稿', () => withHome(async () => {
   await assert.rejects(() => T.requestAnalysisDraft(ctx, snapshot), /已达收敛条件/)
   assert.equal(calls.prompts.length, 0)
 }))
+
+test('一键配置工具义务 HTTP 闭环：启动、提交建议、预览后应用并保留 confirmBefore', () => withHome(async home => {
+  const { ctx, tools, calls } = makeCtx()
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '多问题提问', content: '需要用户拍板的多问题必须调用 ask_user_question，并给出规范选项。', guard: { confirmBefore: ['edit'] } })
+  await plugin.saveStore(doc)
+  plugin.apply(ctx)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const ruleId = doc.rules[0].id
+
+  const start = await request(ctx, 'POST', { action: 'guardConfig.start', expectedRevision: doc.revision })
+  assert.equal(start.statusCode, 200)
+  assert.equal(start.json.guardConfig.status, 'running')
+  assert.equal(start.json.guardConfig.revision, doc.revision)
+  assert.ok(start.json.guardConfig.id.startsWith('guard-config-'))
+  assert.equal(calls.create.cwd, home)
+  assert.match(calls.prompts[0].content[0].text, /rule_context_guard_config_submit/)
+  assert.match(calls.prompts[0].content[0].text, /guard-config\.json/)
+  assert.match(calls.prompts[0].content[0].text, /before-this-call/)
+  assert.match(calls.prompts[0].content[0].text, /askUserQuestionOptions/)
+  assert.match(calls.prompts[0].content[0].text, /已有 guard\.obligations 的规则禁止建议/)
+
+  const state = await T.readGuardConfigState()
+  assert.equal(state.snapshot.rules.length, 1)
+  const again = await request(ctx, 'POST', { action: 'guardConfig.start', expectedRevision: doc.revision })
+  assert.equal(again.statusCode, 409)
+
+  const tool = tools.get('rule_context_guard_config_submit')
+  assert.ok(tool)
+  const payload = {
+    analysisId: start.json.guardConfig.id,
+    summary: '发现 1 条规则可配置工具义务。',
+    suggestions: [{
+      ruleId,
+      evidence: '需要用户拍板的多问题必须调用 ask_user_question，并给出规范选项。',
+      reason: '规则明确要求多问题时调用 ask_user_question，且要求选项规范。',
+      obligations: [
+        {
+          id: 'auto-multi-question', checkpoint: 'turn-end',
+          trigger: { output: 'multiDecisionQuestion' },
+          require: [{ kind: 'tool-called', tool: 'ask_user_question', minCalls: 1 }],
+          onViolation: 'steer', message: '多问题必须调用 ask_user_question。',
+        },
+        {
+          id: 'auto-ask-format', checkpoint: 'before-tool',
+          trigger: { tool: 'ask_user_question' },
+          require: [{ kind: 'args-valid', validator: 'askUserQuestionOptions' }],
+          onViolation: 'block', message: '向用户提问时必须给出规范选项。',
+        },
+      ],
+    }],
+  }
+  await assert.rejects(() => tool.execute(payload, { agent: { id: 'wrong-session' } }), /其他会话/)
+  const submitted = await tool.execute(payload, { agent: { id: 'analysis-session-1' } })
+  assert.match(submitted, /已保存/)
+  const got = await request(ctx, 'GET')
+  assert.equal(got.json.guardConfig.status, 'done')
+  assert.equal(got.json.guardConfig.summary, '发现 1 条规则可配置工具义务。')
+  assert.equal(got.json.guardConfig.suggestions.length, 1)
+  assert.equal(got.json.guardConfig.suggestions[0].ruleNumber, 1)
+  assert.equal(got.json.guardConfig.suggestions[0].obligations.length, 2)
+  assert.equal(got.json.guardConfig.suggestions[0].obligations[0].require[0].within, 'turn')
+  assert.equal(got.json.guardConfig.suggestions[0].obligations[1].require[0].kind, 'args-valid')
+  assert.equal((await plugin.readStore()).rules[0].guard.obligations, undefined)
+
+  const early = await request(ctx, 'POST', { action: 'guardConfig.apply', expectedRevision: doc.revision - 1 })
+  assert.equal(early.statusCode, 409)
+  const applied = await request(ctx, 'POST', { action: 'guardConfig.apply', expectedRevision: doc.revision })
+  assert.equal(applied.statusCode, 200)
+  assert.equal(applied.json.document.revision, doc.revision + 1)
+  const configured = applied.json.document.rules[0]
+  assert.deepEqual(configured.guard.confirmBefore, ['edit'])
+  assert.equal(configured.guard.obligations.length, 2)
+  assert.equal(configured.guard.obligations[0].id, 'auto-multi-question')
+  assert.equal(applied.json.guardConfig.appliedRevision, doc.revision + 1)
+  assert.ok(applied.json.guardConfig.appliedAt)
+  const history = await T.readHistory()
+  assert.match(history[history.length - 1].summary, /应用工具义务配置建议（1 条规则）/)
+
+  const againApply = await request(ctx, 'POST', { action: 'guardConfig.apply', expectedRevision: doc.revision + 1 })
+  assert.equal(againApply.statusCode, 409)
+}))
+
+test('一键配置建议校验：不能为已有 obligations 的规则覆盖，不能提交未知规则或非法义务', () => {
+  const snapshot = {
+    revision: 3,
+    rules: [
+      { id: 'r1', number: 1, level: 'L0', title: '已有义务', content: '有多问题必须调用工具。', guard: { obligations: [{ id: 'old', checkpoint: 'turn-end', trigger: { always: true }, require: [{ kind: 'output-matches', pattern: '依据：' }], onViolation: 'warn' }] } },
+      { id: 'r2', number: 2, level: 'L0', title: '可配置', content: '调用 ask_user_question 时必须给出选项。' },
+    ],
+  }
+  const state = { id: 'guard-config-test', status: 'running', revision: 3, snapshot }
+  const base = { analysisId: state.id, summary: '建议', suggestions: [{ ruleId: 'r2', evidence: '调用 ask_user_question 时必须给出选项。', reason: '规则明确要求', obligations: [{ id: 'a1', checkpoint: 'before-tool', trigger: { tool: 'ask_user_question' }, require: [{ kind: 'args-valid', validator: 'askUserQuestionOptions' }], onViolation: 'block' }] }] }
+  const ok = plugin.normalizeGuardConfigSubmission(state, base)
+  assert.equal(ok.suggestions[0].ruleId, 'r2')
+  assert.equal(ok.suggestions[0].obligations[0].id, 'a1')
+
+  assert.throws(() => plugin.normalizeGuardConfigSubmission(state, { ...base, suggestions: [{ ...base.suggestions[0], ruleId: 'r1' }] }), /已有 guard\.obligations/)
+  assert.throws(() => plugin.normalizeGuardConfigSubmission(state, { ...base, analysisId: 'wrong' }), /不匹配/)
+  assert.throws(() => plugin.normalizeGuardConfigSubmission(state, { ...base, suggestions: [{ ...base.suggestions[0], ruleId: 'missing' }] }), /不是快照中的规则/)
+  assert.throws(() => plugin.normalizeGuardConfigSubmission(state, { ...base, suggestions: [{ ...base.suggestions[0], obligations: [{ id: 'bad', checkpoint: 'turn-end', trigger: { always: true }, require: [{ kind: 'tool-called', tool: 'x' }], onViolation: 'block' }] }] }), /onViolation 在 turn-end 只支持 steer、warn/)
+})
+
+test('一键配置应用纯函数：保留已有 confirmBefore，并让配置后的义务立即进入规则 guard', () => {
+  const doc = {
+    version: 1, revision: 4, categories: [],
+    rules: [{ id: 'r1', number: 1, level: 'L0', title: '规则', content: '正文', guard: { confirmBefore: ['edit', 'build'] } }],
+    nextNumber: 2,
+  }
+  const state = { id: 'guard-config-apply', status: 'done', revision: 4, snapshot: structuredClone(doc), appliedAt: null, suggestions: [{ ruleId: 'r1', ruleNumber: 1, ruleTitle: '规则', evidence: '正文', reason: '理由', obligations: [{ id: 'auto-1', checkpoint: 'before-tool', trigger: { tool: 'ask_user_question' }, require: [{ kind: 'args-valid', validator: 'askUserQuestionOptions' }], onViolation: 'block' }] }] }
+  const next = plugin.applyGuardConfig(doc, state)
+  assert.equal(next.revision, 5)
+  assert.deepEqual(next.rules[0].guard.confirmBefore, ['edit', 'build'])
+  assert.equal(next.rules[0].guard.obligations[0].id, 'auto-1')
+  assert.deepEqual(doc.rules[0].guard, { confirmBefore: ['edit', 'build'] })
+
+  const empty = { ...state, suggestions: [] }
+  assert.throws(() => plugin.applyGuardConfig(plugin.applyAction(doc, { action: 'rule.update', id: 'r1', title: '规则', content: '正文' }), empty), /没有可应用/)
+})
+
+test('工具义务配置超时状态转换', () => {
+  const old = { status: 'running', startedAt: new Date(Date.now() - T.GUARD_CONFIG_TIMEOUT_MS - 1000).toISOString() }
+  assert.equal(T.isGuardConfigExpired(old), true)
+  const expired = T.expireGuardConfig(old)
+  assert.equal(expired.status, 'failed')
+  assert.match(expired.error, /15 分钟/)
+  assert.equal(T.isGuardConfigExpired({ status: 'done', startedAt: old.startedAt }), false)
+})
+
+test('项目级一键配置使用项目级 guard-config.json 与工作区 cwd', () => withHome(async home => {
+  const workspace = join(home, 'project')
+  await mkdir(workspace, { recursive: true })
+  const { ctx, calls } = makeCtx()
+  ctx.workspaceRegistry.list = async () => [{ id: 'w1', path: workspace, title: '示例项目' }]
+  await plugin.readStore()
+  const scope = { kind: 'project', workspacePath: workspace, workspaceTitle: '示例项目' }
+  await T.withScope(scope, async () => {
+    let doc = await plugin.readStore()
+    doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '项目规则', content: '项目必须遵守。' })
+    await plugin.saveStore(doc)
+  })
+  plugin.apply(ctx)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const url = '/api/rule-context?scope=project&workspace=' + encodeURIComponent(workspace) + '&title=' + encodeURIComponent('示例项目')
+  const result = await request(ctx, 'POST', { action: 'guardConfig.start', expectedRevision: 1 }, url)
+  assert.equal(result.statusCode, 200)
+  assert.equal(result.json.guardConfig.scope.kind, 'project')
+  assert.equal(calls.create.cwd, workspace.replaceAll('\\', '/'))
+  assert.match(calls.prompts[0].content[0].text, /项目级规则/)
+  assert.match(calls.prompts[0].content[0].text, /示例项目/)
+  assert.match(calls.renames[0].title, /工具义务配置 · 示例项目/)
+  const projectState = await T.withScope(scope, () => T.readGuardConfigState())
+  assert.equal(projectState.snapshot.rules.length, 1)
+  assert.equal(projectState.revision, 1)
+  assert.equal(await T.readGuardConfigState(), null)
+}))

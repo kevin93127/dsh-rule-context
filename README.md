@@ -17,7 +17,7 @@
 - **加载审计与去重**：同一会话对同一 revision 已加载的分类不会重复返回正文，日志写入 `rules/load-log.jsonl`；上下文被压缩后可用 `force: true` 重新加载。
 - **路由示例与评测集**：分类可填「适用示例」，会进入底座路由与 L1 加载文本；`docs/routing-eval.json` 提供 28 条中文路由评测用例。
 - **通用路由检查与执行门禁**：每条新用户消息后，先用 `rule_context_load` 完成本轮分类路由（无适用分类传 `categories: []`）；路由完成前及带门禁规则尚未取得用户确认前，写入类工具与常见构建/测试命令会被 `tools/pre-execute` 拒绝。
-- **通用工具义务门禁**：规则可通过 `guard.obligations` 声明 `before-tool` / `turn-end` 的任意工具义务（`tool-called`、`args-valid`、`output-matches` 等），内置 `askUserQuestionOptions` 入参校验与 `multiDecisionQuestion` 最终答复检测；`before-tool` 可 `block`/`warn`，`turn-end` 可 `steer`/`warn`，同一轮同一义务最多纠偏一次。
+- **通用工具义务门禁**：规则可通过 `guard.obligations` 声明 `before-tool` / `turn-end` 的任意工具义务（`tool-called`、`args-valid`、`output-matches` 等），内置 `askUserQuestionOptions` 入参校验与 `multiDecisionQuestion` 最终答复检测；`before-tool` 可 `block`/`warn`，`turn-end` 可 `steer`/`warn`，同一轮同一义务最多纠偏一次。规则管理页支持「一键配置工具义务」批量生成建议，预览后应用。
 - **skill 目录逐项核验门禁**：插件从会话的 `skill-catalog` 消息读取当前可见 skill（不硬编码名字）；每条新用户消息后，先用 `skill` 工具加载命中项，再用 `rule_context_skill_review` 提交覆盖全部可见 skill 名称的 `reviewed` 与已加载的 `selected`（没有命中传空数组）。未完成核验前同样拒绝写入类工具。
 - **搜索、预算与预览**：设置页可按标题/正文/分类搜索；L0 页显示字数与 12000 字建议预算；编辑规则时显示增删行预览。
 - **一键解析**：设置页点击「一键解析」会新建一个本地 DSH 分析会话，对当前范围的规则做只读分析，并提交结构化的重复、冲突、冗余、分类与路由问题报告；同时展示本地快检结果。设置页只保留「查看解析结果」「查看优化稿」等入口按钮，报告与优化稿分别在独立弹窗中查看，不再在设置页内折叠展开。解析结果弹窗内提供「生成优化稿」「查看解析会话」「查看优化稿」按钮；点击「生成优化稿」后，原解析会话用 `rule_context_analysis_draft_submit` 提交结构化优化稿，请求后按钮禁用并显示等待状态，同一报告不会重复排队。优化稿弹窗展示每条改动、正文差异与 L0 预算，并在弹窗内提供「一键应用」按钮，点击后才一次性写入规则、递增 revision 并记入历史版本。一键解析只对已按 L0/L1 结构化的范围开放：空规则库或初始化尚未完成时会禁用按钮并提示先导入或初始化，服务端也会返回 409（`RULE_CONTEXT_NOT_STRUCTURED`）。
@@ -162,6 +162,14 @@ dsh plugin --profile <profile> add dsh-rule-context
 ```
 
 路由复核提醒现在会明确提示：已加载分类要传 `force: true` 才会重新返回规则正文；插件不会自动重放已加载规则，避免复核静默膨胀上下文。
+
+#### 一键配置工具义务（批量生成建议，预览后应用）
+
+- 规则管理页工具栏的「一键配置工具义务」会新建一个本地只读分析会话，读取当前管理范围（用户全局或项目级）的规则快照，按规则原文识别可用现有 `guard.obligations` 能力表达的硬性工具义务。
+- 模型只能使用已支持的 `checkpoint`、`trigger`、`require`、`onViolation`、detector 与 validator；只对明确、可稳定判定的规则给建议，纯语义或建议性表述留空。`summary`、每条建议的 `evidence`（规则原文依据）与 `reason` 会一起展示。提交工具为 `rule_context_guard_config_submit`，结果写入 `rules/guard-config.json`（项目级为对应工作区文件），不会直接修改规则。
+- 分析完成后自动打开预览弹窗，逐条展示规则、依据、理由与将写入的 `obligations`。点击「一键应用」后 revision 加 1，应用前状态记入历史版本；取消或关闭不修改规则。分析期间规则变化会让建议标记为过期并禁止应用，需要重新生成。
+- 已有 `guard.obligations` 的规则不参与自动建议、不会被覆盖；已有 `confirmBefore` 保留。若当前范围所有规则都已有 `obligations`，按钮不可用。
+- 同一时间只允许一个工具义务配置分析或规则解析任务；配置分析 15 分钟未提交会转为失败。该按钮调用模型，会消耗一次本地分析会话的 token；不使用本功能时现有规则不会产生额外配置或开销。
 
 ## 给主代理的使用方式
 

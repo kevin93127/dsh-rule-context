@@ -18,6 +18,7 @@ const MAX_BODY = 4 * 1024 * 1024
 const HISTORY_LIMIT = 30
 const INIT_TIMEOUT_MS = 10 * 60 * 1000
 const ANALYSIS_TIMEOUT_MS = 15 * 60 * 1000
+const GUARD_CONFIG_TIMEOUT_MS = 15 * 60 * 1000
 const L0_BUDGET = 12000
 const ANALYSIS_KINDS = new Set(['duplicate', 'conflict', 'redundant', 'routing', 'robustness', 'generalization', 'other'])
 const ANALYSIS_SEVERITIES = new Set(['blocker', 'major', 'minor'])
@@ -92,6 +93,7 @@ function projectPaths(workspacePath) {
     initState: join(directory, `${key}.initialization.json`),
     history: join(directory, `${key}.history.json`),
     analysis: join(directory, `${key}.analysis.json`),
+    guardConfig: join(directory, `${key}.guard-config.json`),
     loadLog: join(dshHome(), 'rules', 'load-log.jsonl'),
     guardLog: join(dshHome(), 'rules', 'guard-log.jsonl'),
     key,
@@ -107,6 +109,7 @@ function rulePaths() {
     initState: join(home, 'rules', '.initialization.json'),
     history: join(home, 'rules', 'history.json'),
     analysis: join(home, 'rules', 'analysis.json'),
+    guardConfig: join(home, 'rules', 'guard-config.json'),
     loadLog: join(home, 'rules', 'load-log.jsonl'),
     guardLog: join(home, 'rules', 'guard-log.jsonl'),
   }
@@ -1838,6 +1841,49 @@ function expireAnalysis(state) {
   }
 }
 
+function guardConfigPublic(state) {
+  if (!state) return null
+  const { snapshot: _snapshot, ...rest } = state
+  return rest
+}
+
+async function readGuardConfigState() {
+  let text
+  try {
+    text = await readFile(rulePaths().guardConfig, 'utf8')
+  } catch (error) {
+    if (error?.code === 'ENOENT') return null
+    fail(`读取工具义务配置状态失败：${error?.message ?? error}`, 500)
+  }
+  let state
+  try {
+    state = JSON.parse(text)
+  } catch (error) {
+    fail(`工具义务配置状态不是有效 JSON：${error?.message ?? error}`, 500)
+  }
+  if (!isRecord(state)) fail('工具义务配置状态不是有效对象', 500)
+  return state
+}
+
+async function writeGuardConfigState(state) {
+  await writeAtomic(rulePaths().guardConfig, JsonText(state))
+}
+
+function isGuardConfigExpired(state, now = Date.now()) {
+  if (state?.status !== 'running') return false
+  const started = Date.parse(state?.startedAt ?? '')
+  return !Number.isFinite(started) || now - started >= GUARD_CONFIG_TIMEOUT_MS
+}
+
+function expireGuardConfig(state) {
+  return {
+    ...state,
+    status: 'failed',
+    finishedAt: new Date().toISOString(),
+    error: state?.error || '工具义务配置分析超过 15 分钟未提交建议，请重新点击「一键配置工具义务」。',
+  }
+}
+
 /** 本地快速自检：不调用模型，只检查确定性信号，供规则管理页展示。 */
 export function quickCheck(doc) {
   const rules = Array.isArray(doc?.rules) ? doc.rules : []
@@ -2103,6 +2149,8 @@ async function startAnalysis(ctx, doc) {
   const existing = await readAnalysisState()
   if (existing?.status === 'running' && !isAnalysisExpired(existing)) fail('已有一个规则解析任务正在运行，请等待其完成。', 409)
   if (existing?.status === 'running') await writeAnalysisState(expireAnalysis(existing))
+  const guardConfig = await readGuardConfigState()
+  if (guardConfig?.status === 'running' && !isGuardConfigExpired(guardConfig)) fail('已有工具义务配置分析正在运行，请等待其完成后再一键解析。', 409)
   if (doc.initialization?.status === 'pending') fail('规则初始化尚未完成，当前范围尚未形成 L0/L1 结构，暂不能一键解析。请先完成初始化或取消自动分类，再使用一键解析。', 409, 'RULE_CONTEXT_NOT_STRUCTURED')
   if (!Array.isArray(doc.rules) || doc.rules.length === 0) fail('当前范围的规则尚未按 L0/L1 结构化，暂不能一键解析。请先导入或手工新增 L0/L1 规则，再使用一键解析。', 409, 'RULE_CONTEXT_NOT_STRUCTURED')
   const scope = currentScope()
@@ -2369,6 +2417,176 @@ export function applyAnalysisDraft(doc, state) {
   return next
 }
 
+
+function buildGuardConfigPrompt(state) {
+  const scope = currentScope()
+  const lines = [
+    '你收到一条由 rule-context 插件发起的「工具义务一键配置」只读分析任务。',
+    `分析范围：${analysisScopeLabel()}；规则库 revision ${state.revision}。`,
+    `本次配置状态与规则快照保存在：${rulePaths().guardConfig}`,
+    '请先用 read 完整读取该 JSON，并且只分析其中的 snapshot。',
+    '',
+    '目标：为 snapshot 中尚未配置 guard.obligations 的规则，找出可以直接由本插件现有确定性门禁能力表达的硬性工具义务，生成可预览、可一键应用的建议。不要修改规则正文，不要修改任何文件，不要调用任何规则修改工具或写 API。',
+    '',
+    '可用的义务能力（只能使用以下字段与枚举，禁止发明 detector、validator、工具名或新字段）：',
+    '1. checkpoint "before-tool"（工具执行前检查）：',
+    '   - trigger: {"tool": "工具名"} 或 {"tool": ["工具A","工具B"]}，可选 argsMatch: {"参数顶层字段": "正则字符串"}；',
+    '   - require 可用：{"kind":"tool-called","tool":"工具名","argsMatch":{...},"minCalls":1,"within":"turn"|"before-this-call"}（要求本轮或当前调用前已成功调用过匹配的工具）；{"kind":"args-valid","validator":"askUserQuestionOptions"}（校验即将执行的 ask_user_question 参数：每题除兜底项外 2–4 个选项、首项标「（推荐）」、有 description、有「我再想想 / 其它」兜底项）；',
+    '   - onViolation 只能是 "block" 或 "warn"。',
+    '2. checkpoint "turn-end"（本轮最终答复后检查）：',
+    '   - trigger: {"output":"multiDecisionQuestion"}（保守检测最终答复里是否有多个待拍板问题）或 {"always":true}；',
+    '   - require 可用：{"kind":"tool-called","tool":"工具名","argsMatch":{...},"minCalls":1,"within":"turn"}；{"kind":"output-matches","pattern":"正则","flags":"i"}；',
+    '   - onViolation 只能是 "steer" 或 "warn"。',
+    '3. 每条 obligation 可用字段：id、description、checkpoint、trigger、require、onViolation、message、enabled。',
+    '',
+    '判断准则（宁缺毋滥，误报比漏报代价更高）：',
+    '- 只给规则正文明确要求、且能用上述能力稳定判断的硬性义务生成建议；建议性、可选、纯语义（如“答案要有说服力”）或无法稳定判断的规则不要生成建议。',
+    '- 已有 guard.obligations 的规则禁止建议，不要覆盖用户手动配置。没有任何合适规则时 suggestions 传 []，并在 summary 写明原因。',
+    '- 不要生成过于宽泛的义务：不要因为规则提到“向用户确认”就给所有最终答复套 turn-end 必调工具或 always；不要把格式校验建议到根本不要求该工具的规则。',
+    '- 典型可用示例（仅示意，按原文选择，不要机械复制）：规则明确要求“多问题必须用 ask_user_question 且给选项”→ 可同时建议 turn-end（trigger multiDecisionQuestion，require tool-called ask_user_question，onViolation steer）与 before-tool（trigger ask_user_question，require args-valid askUserQuestionOptions，onViolation block）；规则明确要求“调用 A 前必须成功调用 B”→ before-tool trigger A，require tool-called B，within before-this-call，onViolation block。',
+    '- 每条建议的 obligations 要精确对应规则原文；不要为了“看起来完整”叠加不相关义务。',
+    '',
+    '提交格式：完成后必须调用工具 rule_context_guard_config_submit，结构：',
+    `{"analysisId":"${state.id}","summary":"不超过 400 字的说明","suggestions":[{"ruleId":"rule-...","evidence":"规则原文中的直接依据","reason":"为什么这样配置","obligations":[{"id":"auto-...","checkpoint":"before-tool","trigger":{"tool":"ask_user_question"},"require":[{"kind":"args-valid","validator":"askUserQuestionOptions"}],"onViolation":"block","message":"向用户提问时必须给出合规选项。"}]}]}`,
+    'evidence 必须引用规则原文；每个规则最多一条建议，每条建议 obligations 最多 5 项。所有 obligation 提交时会经过现有 normalize 校验，不合法的字段会导致提交失败。',
+    '只把建议提交到规则管理页预览；不要直接应用，也不要调用任何规则修改工具或写 API。',
+  ]
+  if (scope.kind === 'project') lines.splice(3, 0, `工作区：${scope.workspaceTitle || basename(scope.workspacePath)}（${scope.workspacePath}）`)
+  return lines.join('\n')
+}
+
+async function startGuardConfig(ctx, doc) {
+  const existing = await readGuardConfigState()
+  if (existing?.status === 'running' && !isGuardConfigExpired(existing)) fail('已有一个工具义务配置分析正在运行，请等待其完成。', 409)
+  if (existing?.status === 'running') await writeGuardConfigState(expireGuardConfig(existing))
+  const analysis = await readAnalysisState()
+  if (analysis?.status === 'running' && !isAnalysisExpired(analysis)) fail('已有规则解析任务正在运行，请等待其完成后再配置工具义务。', 409)
+  if (doc.initialization?.status === 'pending') fail('规则初始化尚未完成，当前范围还没有结构化的 L0/L1 规则，暂不能一键配置工具义务。请先完成初始化或取消自动分类。', 409, 'RULE_CONTEXT_NOT_STRUCTURED')
+  if (!Array.isArray(doc.rules) || doc.rules.length === 0) fail('当前范围的规则尚未按 L0/L1 结构化，暂不能一键配置工具义务。请先导入或手工新增 L0/L1 规则。', 409, 'RULE_CONTEXT_NOT_STRUCTURED')
+  if (!doc.rules.some(rule => !(Array.isArray(rule?.guard?.obligations) && rule.guard.obligations.length > 0))) {
+    fail('当前范围的所有规则都已有 guard.obligations，无需重复一键配置。', 409, 'RULE_CONTEXT_GUARD_CONFIG_ALREADY_SET')
+  }
+  const scope = currentScope()
+  const now = new Date().toISOString()
+  const state = {
+    version: 1,
+    id: `guard-config-${randomUUID()}`,
+    status: 'running',
+    revision: Number.isFinite(doc.revision) ? doc.revision : 0,
+    startedAt: now,
+    scope: scope.kind === 'project'
+      ? { kind: 'project', workspacePath: scope.workspacePath, workspaceTitle: scope.workspaceTitle || basename(scope.workspacePath) }
+      : { kind: 'global' },
+    snapshot: structuredClone(doc),
+    summary: null,
+    suggestions: [],
+  }
+  await writeGuardConfigState(state)
+  try {
+    if (typeof ctx?.sessionController?.create !== 'function' || typeof ctx?.sessionController?.prompt !== 'function') {
+      throw new Error('sessionController 服务不可用')
+    }
+    const cwd = scope.kind === 'project' ? scope.workspacePath : dshHome()
+    const created = await ctx.sessionController.create({ cwd })
+    const sessionId = created?.sessionId
+    if (typeof sessionId !== 'string' || sessionId === '') throw new Error('创建工具义务配置会话未返回 sessionId')
+    state.sessionId = sessionId
+    internalRuleContextSessions.add(sessionId)
+    await writeGuardConfigState(state)
+    const name = scope.kind === 'project' ? (scope.workspaceTitle || basename(scope.workspacePath)) : '全局'
+    try {
+      await ctx.sessionController.rename({ sessionId, title: `工具义务配置 · ${name} · revision ${state.revision}` })
+    } catch (error) {
+      ctx.logger?.warn?.(`rule-context: 工具义务配置会话重命名失败：${error?.message ?? error}`)
+    }
+    await ctx.sessionController.prompt({
+      sessionId,
+      requestId: `rule-context-guard-config-${randomUUID()}`,
+      mode: 'queue',
+      content: [{ type: 'text', text: buildGuardConfigPrompt(state) }],
+    }, new AbortController().signal)
+    ctx.logger?.info?.(`rule-context: 已创建工具义务配置会话 ${sessionId}`)
+    return state
+  } catch (error) {
+    state.status = 'failed'
+    state.finishedAt = new Date().toISOString()
+    state.error = `启动工具义务配置分析失败：${error?.message ?? error}`
+    await writeGuardConfigState(state)
+    fail(state.error, 503)
+  }
+}
+
+/** 校验工具义务配置分析会话提交的批量建议。 */
+export function normalizeGuardConfigSubmission(state, payload) {
+  if (!isRecord(payload)) fail('提交必须是一个对象')
+  if (payload.analysisId !== state.id) fail('analysisId 与当前工具义务配置任务不匹配', 409)
+  if (!Array.isArray(payload.suggestions)) fail('suggestions 必须是数组')
+  if (payload.suggestions.length > 30) fail('suggestions 最多 30 条')
+  const summary = cleanOptional(payload.summary, 'summary')
+  if (summary.length === 0) fail('summary 不能为空')
+  if (summary.length > 1000) fail('summary 过长（最多 1000 字）')
+  const rules = Array.isArray(state.snapshot?.rules) ? state.snapshot.rules : []
+  const byId = new Map(rules.map(rule => [rule.id, rule]))
+  const seen = new Set()
+  const suggestions = []
+  for (const [index, item] of payload.suggestions.entries()) {
+    const path = `suggestions[${index}]`
+    if (!isRecord(item)) fail(`${path} 必须是对象`)
+    const allowed = new Set(['ruleId', 'evidence', 'reason', 'obligations'])
+    for (const key of Object.keys(item)) if (!allowed.has(key)) fail(`${path}.${key} 不是支持的字段`)
+    const ruleId = typeof item.ruleId === 'string' ? item.ruleId.trim() : ''
+    const rule = byId.get(ruleId)
+    if (!rule) fail(`${path}.ruleId 不是快照中的规则：${ruleId || '（空）'}`)
+    if (seen.has(ruleId)) fail(`${path}.ruleId 重复：${ruleId}`)
+    seen.add(ruleId)
+    if (Array.isArray(rule?.guard?.obligations) && rule.guard.obligations.length > 0) {
+      fail(`规则「${rule.title}」已有 guard.obligations，不能覆盖已有配置；请不要为它生成建议`)
+    }
+    const evidence = cleanRequired(item.evidence, `${path}.evidence`)
+    const reason = cleanRequired(item.reason, `${path}.reason`)
+    if (evidence.length > 1000) fail(`${path}.evidence 过长（最多 1000 字）`)
+    if (reason.length > 1000) fail(`${path}.reason 过长（最多 1000 字）`)
+    if (!Array.isArray(item.obligations) || item.obligations.length === 0) fail(`${path}.obligations 必须是非空数组`)
+    if (item.obligations.length > 5) fail(`${path}.obligations 最多 5 项`)
+    const obligations = normalizeGuardObligations(item.obligations, `${path}.obligations`)
+    suggestions.push({
+      ruleId,
+      ruleNumber: rule.number,
+      ruleTitle: rule.title,
+      evidence,
+      reason,
+      obligations,
+    })
+  }
+  return { summary, suggestions, submittedAt: new Date().toISOString() }
+}
+
+/** 纯函数：把已完成的一键配置建议应用到快照对应的规则，保留已有 guard 配置。 */
+export function applyGuardConfig(doc, state) {
+  if (!state || state.status !== 'done') fail('当前没有已完成的工具义务配置建议，请先点击「一键配置工具义务」', 409)
+  if (!Array.isArray(state.suggestions) || state.suggestions.length === 0) fail('当前没有可应用的规则义务建议', 409)
+  if (state.appliedAt) fail('这份工具义务配置建议已经应用，如需再次配置请重新点击「一键配置工具义务」', 409)
+  const revision = Number.isFinite(doc.revision) ? doc.revision : 0
+  if (state.revision !== revision) fail('规则已变化，工具义务配置建议已过期，请重新点击「一键配置工具义务」', 409)
+  if (JSON.stringify(doc) !== JSON.stringify(state.snapshot)) fail('当前规则与配置时的快照不一致，请重新点击「一键配置工具义务」', 409)
+  const next = structuredClone(doc)
+  const now = new Date().toISOString()
+  for (const suggestion of state.suggestions) {
+    const index = next.rules.findIndex(rule => rule.id === suggestion.ruleId)
+    if (index < 0) fail(`未找到建议对应的规则：${suggestion.ruleId}`, 409)
+    const existing = next.rules[index].guard
+    if (Array.isArray(existing?.obligations) && existing.obligations.length > 0) {
+      fail(`规则「${next.rules[index].title}」已有 guard.obligations，不能覆盖已有配置`, 409)
+    }
+    const guard = normalizeRuleGuard({ ...(existing ?? {}), obligations: suggestion.obligations })
+    if (!guard) fail(`规则「${next.rules[index].title}」的义务配置无效`, 400)
+    next.rules[index].guard = guard
+    next.rules[index].updatedAt = now
+  }
+  next.revision = revision + 1
+  next.updatedAt = now
+  return next
+}
 /** 找到当前工具调用会话对应的解析状态（全局或项目级），避免误读全局状态。 */
 async function findAnalysisForExec(exec) {
   const sessionId = exec?.agent?.id
@@ -2387,6 +2605,77 @@ async function findAnalysisForExec(exec) {
   }
   if (globalState) return { state: globalState, scope: GLOBAL_SCOPE }
   return null
+}
+
+/** 找到当前工具调用会话对应的工具义务配置状态（全局或项目级）。 */
+async function findGuardConfigForExec(exec) {
+  const sessionId = exec?.agent?.id
+  const globalState = await readGuardConfigState()
+  if (globalState && (!sessionId || !globalState.sessionId || globalState.sessionId === sessionId)) {
+    return { state: globalState, scope: GLOBAL_SCOPE }
+  }
+  const cwd = exec?.agent?.session?.header?.cwd
+  if (cwd) {
+    const workspace = workspaceForCwd(cwd, await listWorkspaces(hostContext))
+    if (workspace) {
+      const scope = { kind: 'project', workspacePath: workspace.path, workspaceTitle: workspace.title }
+      const state = await scopeStorage.run(scope, readGuardConfigState)
+      if (state && (!sessionId || !state.sessionId || state.sessionId === sessionId)) return { state, scope }
+    }
+  }
+  if (globalState) return { state: globalState, scope: GLOBAL_SCOPE }
+  return null
+}
+
+export function createGuardConfigSubmitTool() {
+  return {
+    name: 'rule_context_guard_config_submit',
+    description: '提交 rule-context 一键配置工具义务的结构化建议。只能由本次工具义务配置会话调用；提交前必须完整读取状态文件中的 snapshot。只保存建议供用户预览，不直接修改规则。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        analysisId: { type: 'string' },
+        summary: { type: 'string' },
+        suggestions: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ruleId: { type: 'string' },
+              evidence: { type: 'string' },
+              reason: { type: 'string' },
+              obligations: { type: 'array', items: { type: 'object', additionalProperties: true } },
+            },
+            required: ['ruleId', 'evidence', 'reason', 'obligations'],
+          },
+        },
+      },
+      required: ['analysisId', 'summary', 'suggestions'],
+    },
+    output: {
+      schema: { type: 'string' },
+      render(_args, value) {
+        return [{ type: 'text', text: String(value ?? '') }]
+      },
+    },
+    async execute(args, exec) {
+      const found = await findGuardConfigForExec(exec)
+      if (!found) fail('当前没有工具义务配置任务', 404)
+      const { state, scope } = found
+      if (state.status !== 'running') fail('当前没有进行中的工具义务配置任务', 409)
+      const sessionId = exec?.agent?.id
+      if (state.sessionId && sessionId && state.sessionId !== sessionId) fail('不能由其他会话提交此工具义务配置建议', 403)
+      const result = normalizeGuardConfigSubmission(state, args)
+      state.status = 'done'
+      state.summary = result.summary
+      state.suggestions = result.suggestions
+      state.finishedAt = new Date().toISOString()
+      await scopeStorage.run(scope, () => writeGuardConfigState(state))
+      return `工具义务配置建议已保存：共 ${result.suggestions.length} 条规则。规则管理页可预览并应用。`
+    },
+  }
 }
 
 export function createAnalysisSubmitTool() {
@@ -2808,6 +3097,11 @@ async function handleRequestScoped(ctx, req, res) {
         analysis = expireAnalysis(analysis)
         await writeAnalysisState(analysis)
       }
+      let guardConfig = await readGuardConfigState()
+      if (isGuardConfigExpired(guardConfig)) {
+        guardConfig = expireGuardConfig(guardConfig)
+        await writeGuardConfigState(guardConfig)
+      }
       const paths = rulePaths()
       const scopedWorkspaces = currentScope().kind === 'project'
         ? undefined
@@ -2821,6 +3115,7 @@ async function handleRequestScoped(ctx, req, res) {
         history: await readHistory(),
         scope: currentScope(),
         analysis: analysisPublic(analysis),
+        guardConfig: guardConfigPublic(guardConfig),
         quickCheck: quickCheck(doc),
         ...(scopedWorkspaces ? { workspaces: scopedWorkspaces } : {}),
         ...(candidates ? { candidates } : {}),
@@ -2851,6 +3146,20 @@ async function handleRequestScoped(ctx, req, res) {
         analysisState.appliedAt = new Date().toISOString()
         analysisState.appliedRevision = next.revision
         await writeAnalysisState(analysisState)
+      } else if (action?.action === 'guardConfig.start') {
+        assertExpectedRevision(current, action.expectedRevision)
+        await startGuardConfig(ctx, current)
+        next = current
+      } else if (action?.action === 'guardConfig.apply') {
+        assertExpectedRevision(current, action.expectedRevision)
+        const guardConfigState = await readGuardConfigState()
+        if (!guardConfigState) fail('当前没有工具义务配置任务', 404)
+        next = applyGuardConfig(current, guardConfigState)
+        await recordHistory(current, action, `应用工具义务配置建议（${guardConfigState.suggestions.length} 条规则）`)
+        await saveStore(next)
+        guardConfigState.appliedAt = new Date().toISOString()
+        guardConfigState.appliedRevision = next.revision
+        await writeGuardConfigState(guardConfigState)
       } else if (action?.action === 'history.restore') {
         assertExpectedRevision(current, action.expectedRevision)
         if (typeof action.id !== 'string' || action.id.trim() === '') fail('缺少历史记录 id')
@@ -2956,12 +3265,14 @@ async function handleRequestScoped(ctx, req, res) {
         await saveStore(next)
       }
       const analysis = await readAnalysisState()
+      const guardConfig = await readGuardConfigState()
       const paths = rulePaths()
       return sendJson(res, 200, {
         document: next,
         paths: { data: paths.data, agents: paths.agents },
         history: await readHistory(),
         analysis: analysisPublic(analysis),
+        guardConfig: guardConfigPublic(guardConfig),
         quickCheck: quickCheck(next),
         ...(importPreview ? { importPreview } : {}),
       })
@@ -3175,6 +3486,7 @@ export function apply(ctx) {
   ctx.tools.register(createInitSubmitTool())
   ctx.tools.register(createAnalysisSubmitTool())
   ctx.tools.register(createAnalysisDraftSubmitTool())
+  ctx.tools.register(createGuardConfigSubmitTool())
   ctx.tools.register(createRuleEditTool())
   ctx.tools.register(createSkillReviewTool())
   ctx.on('agent/pre-step', async ({ agent, turn, step, signal, messages }, next) => {
@@ -3501,6 +3813,15 @@ export const __testing = {
   normalizeAnalysisReport,
   normalizeAnalysisDraft,
   applyAnalysisDraft,
+  normalizeGuardConfigSubmission,
+  applyGuardConfig,
+  readGuardConfigState,
+  writeGuardConfigState,
+  startGuardConfig,
+  isGuardConfigExpired,
+  expireGuardConfig,
+  createGuardConfigSubmitTool,
+  GUARD_CONFIG_TIMEOUT_MS,
   createAnalysisSubmitTool,
   createAnalysisDraftSubmitTool,
   createRuleEditTool,

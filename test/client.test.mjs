@@ -103,3 +103,17 @@ test('规则编辑器支持高级工具门禁 obligations 并保留 confirmBefor
   assert.match(source, /工具义务门禁 " \+ change\.guard\.obligations\.length/)
   assert.match(source, /rule\.guard\?\.obligations\?\.length/)
 })
+
+test('规则管理页提供工具义务一键配置入口、进度卡片与预览应用弹窗', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /一键配置工具义务/)
+  assert.match(source, /配置分析中…/)
+  assert.match(source, /action: "guardConfig\.start"/)
+  assert.match(source, /action: "guardConfig\.apply"/)
+  assert.match(source, /function GuardConfigDialog/)
+  assert.match(source, /一键应用 " \+ suggestions\.length \+ " 条建议/)
+  assert.match(source, /已有 confirmBefore 保留，已有 obligations 的规则不会被覆盖/)
+  assert.match(source, /function renderGuardConfig/)
+  assert.match(source, /guardPreviewAutoRef/)
+  assert.match(source, /setGuardConfig\(payload\.guardConfig \?\? null\)/)
+})
