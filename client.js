@@ -48,6 +48,7 @@ window.__ModuleLoader__.load({
 .rcx-help { margin:0; font-size:12px; line-height:18px; color:var(--dsw-alias-label-tertiary); }
 .rcx-textarea { box-sizing:border-box; width:100%; min-height:170px; resize:vertical; padding:8px 10px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-md); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; line-height:20px; }
 .rcx-textarea:focus, .rcx-select:focus { outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary)); outline-offset:2px; }
+.rcx-obligations-textarea { min-height:110px; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:12px; }
 .rcx-select { box-sizing:border-box; width:100%; height:32px; padding:0 8px; border:.5px solid var(--dsw-alias-border-l2); border-radius:var(--dsw-radius-md); background:var(--dsw-alias-bg-layer-1); color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; }
 .rcx-message { margin:0; font-size:13px; line-height:20px; color:var(--dsw-alias-label-secondary); }
 .rcx-modal.rcx-modal { width:min(620px,100%); max-height:calc(100vh - 80px); }
@@ -207,9 +208,12 @@ window.__ModuleLoader__.load({
         : (change?.title || change?.id || "未知规则")
       const categoryName = category ? category.name : (change?.name || change?.id || "未知分类")
       const guardSummary = change && Object.prototype.hasOwnProperty.call(change, "guard")
-        ? (change.guard && Array.isArray(change.guard.confirmBefore) && change.guard.confirmBefore.length > 0
-            ? "（执行门禁：" + change.guard.confirmBefore.join(" / ") + "）"
-            : "（清除执行门禁）")
+        ? (() => {
+            const parts = []
+            if (change.guard && Array.isArray(change.guard.confirmBefore) && change.guard.confirmBefore.length > 0) parts.push("执行门禁：" + change.guard.confirmBefore.join(" / "))
+            if (change.guard && Array.isArray(change.guard.obligations) && change.guard.obligations.length > 0) parts.push("工具义务门禁 " + change.guard.obligations.length + " 项")
+            return parts.length > 0 ? "（" + parts.join("；") + "）" : "（清除门禁）"
+          })()
         : ""
       switch (change?.action) {
         case "category.add": return "新增任务分类「" + (change.name || "") + "」"
@@ -313,6 +317,10 @@ window.__ModuleLoader__.load({
       const [title, setTitle] = useState(editing ? rule.title : "")
       const [content, setContent] = useState(editing ? rule.content : "")
       const [guardActions, setGuardActions] = useState(() => editing && Array.isArray(rule?.guard?.confirmBefore) ? rule.guard.confirmBefore : [])
+      const [obligationsText, setObligationsText] = useState(() => {
+        const existing = editing && Array.isArray(rule?.guard?.obligations) ? rule.guard.obligations : []
+        return existing.length > 0 ? JSON.stringify(existing, null, 2) : ""
+      })
       const [localError, setLocalError] = useState("")
       const category = categories.find(cat => cat.id === dialog.categoryId)
       const levelName = dialog.level === "L0" ? "L0 规则底座" : "L1 任务分类规则"
@@ -324,9 +332,27 @@ window.__ModuleLoader__.load({
       function submit() {
         const nextTitle = title.trim()
         const nextContent = content.replaceAll("\r\n", "\n").trim()
-        const guard = guardActions.length > 0 ? { confirmBefore: guardActions } : null
         if (!nextTitle) { setLocalError("请填写规则标题"); return }
         if (!nextContent) { setLocalError("请填写规则正文"); return }
+        let obligations = []
+        if (obligationsText.trim() !== "") {
+          try {
+            obligations = JSON.parse(obligationsText)
+          } catch {
+            setLocalError("高级工具门禁必须是有效的 JSON 数组")
+            return
+          }
+          if (!Array.isArray(obligations)) {
+            setLocalError("高级工具门禁必须是 JSON 数组")
+            return
+          }
+        }
+        const guard = guardActions.length > 0 || obligations.length > 0
+          ? {
+              ...(guardActions.length > 0 ? { confirmBefore: guardActions } : {}),
+              ...(obligations.length > 0 ? { obligations } : {}),
+            }
+          : null
         setLocalError("")
         if (editing) {
           onSubmit({ action: "rule.update", id: rule.id, title: nextTitle, content: nextContent, guard })
@@ -404,6 +430,18 @@ window.__ModuleLoader__.load({
               h("span", null, "运行构建 / 测试前必须取得用户确认"),
             ),
             h("p", { className: "rcx-help" }, "仅当本规则被加载时生效；本轮通过 ask_user_question 取得用户回答后放行。"),
+          ),
+          h("label", { className: "rcx-field" },
+            h("span", { className: "rcx-label" }, "高级工具门禁（JSON 数组，可选）"),
+            h("textarea", {
+              className: "rcx-textarea rcx-obligations-textarea",
+              value: obligationsText,
+              onChange: event => { setObligationsText(event.target.value); setLocalError("") },
+              placeholder: '例如 [{"checkpoint":"before-tool","trigger":{"tool":"ask_user_question"},...}]',
+              rows: 4,
+              spellCheck: false,
+            }),
+            h("p", { className: "rcx-help" }, "通用 obligations：支持 checkpoint（before-tool / turn-end）、trigger、require、onViolation。保存时由服务端校验字段；留空表示不启用。"),
           ),
           dialog.level === "L0"
             ? h("p", { className: "rcx-help" + (nextL0Chars > L0_BUDGET ? " rcx-budget-over" : "") },
@@ -1381,7 +1419,12 @@ window.__ModuleLoader__.load({
             },
               h("span", { className: "rcx-num" }, String(rule.number) + "."),
               h("span", { className: "rcx-rule-title" }, rule.title),
-              rule.guard?.confirmBefore?.length ? h("span", { className: "rcx-tag" }, "门禁 " + rule.guard.confirmBefore.join(" / ")) : null,
+              rule.guard?.confirmBefore?.length || rule.guard?.obligations?.length
+                ? h("span", { className: "rcx-tag" }, "门禁 " + [
+                    ...(rule.guard.confirmBefore?.length ? [rule.guard.confirmBefore.join(" / ")] : []),
+                    ...(rule.guard.obligations?.length ? ["工具义务 " + rule.guard.obligations.length + " 项"] : []),
+                  ].join(" · "))
+                : null,
               h("span", { className: "rcx-chevron" }, isOpen ? "收起" : "展开"),
             ),
             h("div", { className: "rcx-rule-actions" }, actions),

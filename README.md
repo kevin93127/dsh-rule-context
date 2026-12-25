@@ -1,6 +1,6 @@
 # dsh-rule-context
 
-为 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) 提供用户级与项目级规则管理的插件：把每次会话都必须遵守的 **L0 规则底座**与按任务类型加载的 **L1 任务分类规则**分开，避免把所有规则一次性注入上下文；并支持规则管理、历史版本、项目级候选导入、每轮路由与 skill 目录核验门禁、规则确认/执行门禁、规则强化解析、通用规则提炼与一键解析的覆盖复核闭环。
+为 [DeepSeek Harness](https://github.com/deepseek-ai/dsh) 提供用户级与项目级规则管理的插件：把每次会话都必须遵守的 **L0 规则底座**与按任务类型加载的 **L1 任务分类规则**分开，避免把所有规则一次性注入上下文；并支持规则管理、历史版本、项目级候选导入、每轮路由与 skill 目录核验门禁、规则确认/执行门禁、通用工具义务门禁、规则强化解析、通用规则提炼与一键解析的覆盖复核闭环。
 
 ## 功能
 
@@ -17,6 +17,7 @@
 - **加载审计与去重**：同一会话对同一 revision 已加载的分类不会重复返回正文，日志写入 `rules/load-log.jsonl`；上下文被压缩后可用 `force: true` 重新加载。
 - **路由示例与评测集**：分类可填「适用示例」，会进入底座路由与 L1 加载文本；`docs/routing-eval.json` 提供 28 条中文路由评测用例。
 - **通用路由检查与执行门禁**：每条新用户消息后，先用 `rule_context_load` 完成本轮分类路由（无适用分类传 `categories: []`）；路由完成前及带门禁规则尚未取得用户确认前，写入类工具与常见构建/测试命令会被 `tools/pre-execute` 拒绝。
+- **通用工具义务门禁**：规则可通过 `guard.obligations` 声明 `before-tool` / `turn-end` 的任意工具义务（`tool-called`、`args-valid`、`output-matches` 等），内置 `askUserQuestionOptions` 入参校验与 `multiDecisionQuestion` 最终答复检测；`before-tool` 可 `block`/`warn`，`turn-end` 可 `steer`/`warn`，同一轮同一义务最多纠偏一次。
 - **skill 目录逐项核验门禁**：插件从会话的 `skill-catalog` 消息读取当前可见 skill（不硬编码名字）；每条新用户消息后，先用 `skill` 工具加载命中项，再用 `rule_context_skill_review` 提交覆盖全部可见 skill 名称的 `reviewed` 与已加载的 `selected`（没有命中传空数组）。未完成核验前同样拒绝写入类工具。
 - **搜索、预算与预览**：设置页可按标题/正文/分类搜索；L0 页显示字数与 12000 字建议预算；编辑规则时显示增删行预览。
 - **一键解析**：设置页点击「一键解析」会新建一个本地 DSH 分析会话，对当前范围的规则做只读分析，并提交结构化的重复、冲突、冗余、分类与路由问题报告；同时展示本地快检结果。设置页只保留「查看解析结果」「查看优化稿」等入口按钮，报告与优化稿分别在独立弹窗中查看，不再在设置页内折叠展开。解析结果弹窗内提供「生成优化稿」「查看解析会话」「查看优化稿」按钮；点击「生成优化稿」后，原解析会话用 `rule_context_analysis_draft_submit` 提交结构化优化稿，请求后按钮禁用并显示等待状态，同一报告不会重复排队。优化稿弹窗展示每条改动、正文差异与 L0 预算，并在弹窗内提供「一键应用」按钮，点击后才一次性写入规则、递增 revision 并记入历史版本。一键解析只对已按 L0/L1 结构化的范围开放：空规则库或初始化尚未完成时会禁用按钮并提示先导入或初始化，服务端也会返回 409（`RULE_CONTEXT_NOT_STRUCTURED`）。
@@ -107,6 +108,60 @@ dsh plugin --profile <profile> add dsh-rule-context
 - 一次写入前若有多个前置条件未满足，`tools/pre-execute` 会在同一条拒绝里列出全部未满足项；条件满足后的同一轮后续调用不会再被同一门禁拦截。
 - 规则编辑页可勾选可选的「执行门禁」：`guard.confirmBefore` 支持 `edit`、`build`。当该规则被加载后，本轮未通过 `ask_user_question` 得到用户回答前，对应操作会被拦截。它适用于任意分类和规则，不预设分类名或关键词；没有标记的规则不会触发确认拦截。
 - 拦截与确认写入 `guard-log.jsonl`。门禁只拦常用编辑工具与常见构建/测试命令，不是操作系统级强制安全边界。
+
+### 通用工具义务门禁 `guard.obligations`
+
+除了 `confirmBefore`，规则还可用 `guard.obligations` 声明通用的工具义务。它是一个 `checkpoint → trigger → require → onViolation` 的数组，不针对特定工具写死。
+
+- `checkpoint: "before-tool"`：在 `tools/pre-execute` 检查；`trigger` 支持 `tool`（字符串或数组）与 `argsMatch`（参数顶层字符串字段的正则）；`onViolation` 支持 `block`、`warn`。
+- `checkpoint: "turn-end"`：在 `agent/turn-stopping` 检查最终答复；`trigger` 支持 `output: "multiDecisionQuestion"` 或 `always: true`；`onViolation` 支持 `steer`、`warn`。
+- `require` 数组（全部满足）支持：
+  - `{ "kind": "tool-called", "tool": "skill", "argsMatch": { "name": "git-commit" }, "minCalls": 1, "within": "turn" }`：本轮必须成功调用匹配的工具；只有成功的 `tool/result` 计数，被拒/失败/取消的调用不算；
+  - `{ "kind": "args-valid", "validator": "askUserQuestionOptions" }`：校验当前即将调用的工具参数（仅 `before-tool`）；内置 `askUserQuestionOptions` 检查每题 2–4 个非兜底选项、首项带「（推荐）」、有 description，并有「我再想想 / 其它」兜底项；
+  - `{ "kind": "output-matches", "pattern": "...", "flags": "i" }`：最终答复必须匹配正则（仅 `turn-end`）。
+- `steer` 通过 `agent.steer` 追加一条 `rule-context` 内部纠偏消息并重开 step；同一轮同一 obligation 最多 steer 一次，只作用于顶层会话（跳过子代理）。该动作发生在原答复落库后，属于**发送后纠偏**，不是发送前硬拦截。
+- 没有 `guard.obligations` 的规则不做额外检查；`guard` 元数据不进入 `AGENTS.md`，正常通过不增加模型调用或提示词 token。`warn` 只写 `guard-log`；`block` 会增加一次模型重试；`steer` 会增加至少一个重答 step。
+- `before-tool` 会读取本轮已成功工具的历史；`turn-end` 的 `multiDecisionQuestion` 是保守文本启发式（多待拍板问句或「待确认」+多个待拍板列表项），会漏报也会误报，应按实际反馈调整阈值，不能视为零误伤承诺。规则编辑页的「高级工具门禁（JSON 数组，可选）」可配置 `obligations`，`confirmBefore` 仍可同时勾选。
+
+示例：答题前门禁（多问题必须调用 `ask_user_question`，并检查其选项格式）。
+
+```json
+[
+  {
+    "id": "ask-format",
+    "checkpoint": "before-tool",
+    "trigger": { "tool": "ask_user_question" },
+    "require": [{ "kind": "args-valid", "validator": "askUserQuestionOptions" }],
+    "onViolation": "block",
+    "message": "多问题提问必须使用合规选项。"
+  },
+  {
+    "id": "ask-required",
+    "checkpoint": "turn-end",
+    "trigger": { "output": "multiDecisionQuestion" },
+    "require": [{ "kind": "tool-called", "tool": "ask_user_question", "minCalls": 1, "within": "turn" }],
+    "onViolation": "steer",
+    "message": "本轮有多个待拍板问题，必须调用 ask_user_question。"
+  }
+]
+```
+
+示例：`git commit` 前必须先加载 `git-commit` skill。
+
+```json
+[
+  {
+    "id": "git-commit-skill",
+    "checkpoint": "before-tool",
+    "trigger": { "tool": ["bash", "pwsh"], "argsMatch": { "command": "\\bgit\\s+commit\\b" } },
+    "require": [{ "kind": "tool-called", "tool": "skill", "argsMatch": { "name": "git-commit" }, "minCalls": 1, "within": "turn" }],
+    "onViolation": "block",
+    "message": "执行 git commit 前必须先加载 git-commit skill。"
+  }
+]
+```
+
+路由复核提醒现在会明确提示：已加载分类要传 `force: true` 才会重新返回规则正文；插件不会自动重放已加载规则，避免复核静默膨胀上下文。
 
 ## 给主代理的使用方式
 

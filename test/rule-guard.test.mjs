@@ -429,6 +429,7 @@ test('插件内置 L0 范围变化规则；加载新 skill 或 20 次工具调�
     agent, turn: 1, step: 2, signal: { aborted: false }, messages: [],
   }, makeDecision)
   assert.match(refreshed.messages.at(-1).content[0].text, /路由复核/)
+  assert.match(refreshed.messages.at(-1).content[0].text, /force: true/)
   const blocked = await handlers['tools/pre-execute'](
     { agent, name: 'edit', arguments: {}, signal: new AbortController().signal }, allow,
   )
@@ -543,3 +544,246 @@ test('优化稿只强制覆盖 blocker/major；minor 可留作观察，但不能
     { id: 'F3', kind: 'conflict', severity: 'blocker', ruleIds: ['r1'], evidence: '原文', description: '漏掉阻断项', suggestion: '修复' },
   ] } }, { analysisId: state.id, summary: '漏掉 blocker', changes: [change] }), /未覆盖：F3/)
 })
+
+test('guard.obligations 通用 schema：规范化、拒绝非法组合、导出导入保留', () => {
+  const input = {
+    confirmBefore: ['edit'],
+    obligations: [
+      {
+        id: 'multi-question', checkpoint: 'turn-end',
+        trigger: { output: 'multiDecisionQuestion' },
+        require: [{ kind: 'tool-called', tool: 'ask_user_question', minCalls: 1 }],
+        onViolation: 'steer', message: '多问题必须用 ask_user_question',
+      },
+      {
+        checkpoint: 'before-tool', trigger: { tool: 'ask_user_question' },
+        require: [{ kind: 'args-valid', validator: 'askUserQuestionOptions' }],
+        onViolation: 'block',
+      },
+    ],
+  }
+  const normalized = T.normalizeRuleGuard(input)
+  assert.deepEqual(normalized.confirmBefore, ['edit'])
+  assert.equal(normalized.obligations.length, 2)
+  assert.equal(normalized.obligations[0].enabled, true)
+  assert.equal(normalized.obligations[0].require[0].within, 'turn')
+  assert.equal(normalized.obligations[1].id, 'obligation-2')
+  assert.equal(normalized.obligations[1].require[0].kind, 'args-valid')
+  assert.throws(() => T.normalizeRuleGuard({ obligations: [{ checkpoint: 'turn-end', trigger: { output: 'multiDecisionQuestion' }, require: [{ kind: 'tool-called', tool: 'ask_user_question' }], onViolation: 'block' }] }), /onViolation 在 turn-end 只支持 steer、warn/)
+  assert.throws(() => T.normalizeRuleGuard({ obligations: [{ checkpoint: 'before-tool', trigger: { tool: 'x' }, require: [{ kind: 'args-valid', validator: 'askUserQuestionOptions' }], onViolation: 'steer' }] }), /onViolation 在 before-tool 只支持 block、warn/)
+  assert.throws(() => T.normalizeRuleGuard({ obligations: [{ checkpoint: 'turn-end', trigger: { output: 'multiDecisionQuestion' }, require: [{ kind: 'args-valid', validator: 'askUserQuestionOptions' }], onViolation: 'steer' }] }), /checkpoint 必须是 before-tool/)
+  assert.throws(() => T.normalizeRuleGuard({ obligations: [{ checkpoint: 'before-tool', trigger: { tool: 'bash', argsMatch: { command: '[' } }, require: [{ kind: 'args-valid', validator: 'askUserQuestionOptions' }], onViolation: 'block' }] }), /不是有效正则表达式/)
+  assert.throws(() => T.normalizeRuleGuard({ obligations: [{ id: 'dup', checkpoint: 'before-tool', trigger: { tool: 'a' }, require: [{ kind: 'tool-called', tool: 'b' }], onViolation: 'warn' }, { id: 'dup', checkpoint: 'before-tool', trigger: { tool: 'a' }, require: [{ kind: 'tool-called', tool: 'b' }], onViolation: 'warn' }] }), /obligation id 不能重复/)
+
+  const base = { version: 1, revision: 0, categories: [], rules: [], nextNumber: 1 }
+  const doc = plugin.applyAction(base, {
+    action: 'rule.add', level: 'L0', title: '通用门禁规则', content: '正文',
+    guard: { obligations: [input.obligations[1]] },
+  })
+  assert.equal(doc.rules[0].guard.obligations[0].id, 'obligation-1')
+  const exported = plugin.buildRuleExport(doc, 'global')
+  assert.deepEqual(plugin.normalizeRuleImport(exported).rules[0].guard, doc.rules[0].guard)
+})
+
+test('多问题 detector 与 askUserQuestionOptions validator 的基本边界', () => {
+  assert.equal(T.detectMultiDecisionQuestion('需要你确认两点：\n1. 发送范围按本次所选还是合并发送？\n2. 24 小时内是否允许人工重发？'), true)
+  assert.equal(T.detectMultiDecisionQuestion('发送范围按本次所选还是合并发送？'), false)
+  assert.equal(T.detectMultiDecisionQuestion('账号是什么？密码是多少？'), false)
+  assert.equal(T.detectMultiDecisionQuestion('请提供文件路径、账号和密码。'), false)
+  assert.equal(T.detectMultiDecisionQuestion('分析结论：当前没有批量催件入口。'), false)
+  assert.equal(T.detectMultiDecisionQuestion('待确认事项：\n1. 发送范围按本次所选还是合并发送\n2. 24 小时内是否允许人工强制重发\n3. 是否只催客户负责的文件位'), true)
+  assert.equal(T.detectMultiDecisionQuestion('```\n是否 A？还是 B？\n```'), false)
+  assert.equal(T.detectMultiDecisionQuestion('- F1：规则正文提到待确认、方案与口径，这是引用而不是向用户提问。\n- F2：另一条规则也有方案取舍。'), false)
+
+  const valid = { questions: [{ id: 'q1', question: '怎么改？', options: [
+    { label: '仅前端（推荐）', description: '只改页面。' },
+    { label: '前后端都改', description: '包含接口。' },
+    { label: '我再想想 / 其它', description: '暂不决定。' },
+  ] }] }
+  assert.deepEqual(T.validateAskUserQuestionOptions(valid), [])
+  const bad = { questions: [{ id: 'q1', question: '怎么改？', options: [
+    { label: '仅前端', description: '只改页面。' },
+    { label: '前后端都改', description: '' },
+  ] }] }
+  const issues = T.validateAskUserQuestionOptions(bad)
+  assert.ok(issues.some(issue => issue.includes('兜底项')))
+  assert.ok(issues.some(issue => issue.includes('（推荐）')))
+  assert.ok(issues.some(issue => issue.includes('description')))
+})
+
+test('before-tool 通用义务：tool-called 必须成功调用，参数不匹配仍拦截', () => withHome(async () => {
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '提交前加载技能', content: '提交前加载 git-commit skill。', guard: {
+    obligations: [{ id: 'git-skill', checkpoint: 'before-tool', trigger: { tool: 'bash', argsMatch: { command: 'git commit' } }, require: [{ kind: 'tool-called', tool: 'skill', argsMatch: { name: 'git-commit' }, minCalls: 1 }], onViolation: 'block', message: 'git commit 前必须加载 git-commit skill' }],
+  } })
+  await plugin.saveStore(doc)
+  const { handlers, tools } = makeCtx()
+  await T.waitForStartupSync()
+  const loadTool = tools.find(tool => tool.name === 'rule_context_load')
+  const events = []
+  const agent = { id: 'obligation-before-agent', session: { id: 'obligation-before-agent', header: {}, readEvents: async () => events } }
+  await handlers['agent/pre-step']({ agent, turn: 1, step: 1, signal: { aborted: false }, messages: [userMessage('改提交')] }, makeDecision)
+  await loadTool.execute({ categories: [] }, { agent })
+  const exec = { agent, name: 'bash', arguments: { command: 'git commit -m test' }, signal: new AbortController().signal }
+  let allowed = 0
+  const next = async () => { allowed += 1; return { kind: 'allow' } }
+  const blocked = await handlers['tools/pre-execute'](exec, next)
+  assert.equal(blocked.kind, 'deny')
+  assert.match(blocked.reason, /工具义务门禁/)
+  assert.match(blocked.reason, /git-commit skill/)
+  assert.equal(allowed, 0)
+  events.push(
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'skill', arguments: JSON.stringify({ name: 'git-commit' }) } },
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { toolCallId: 'c1', isError: false } } },
+  )
+  const ok = await handlers['tools/pre-execute'](exec, next)
+  assert.equal(ok.kind, 'allow')
+  assert.equal(allowed, 1)
+}))
+
+test('before-tool 通用义务：askUserQuestionOptions 拒不合法参数，放行合规选项', () => withHome(async () => {
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '多问题提问', content: '多问题必须给出选项。', guard: {
+    obligations: [{ id: 'ask-format', checkpoint: 'before-tool', trigger: { tool: 'ask_user_question' }, require: [{ kind: 'args-valid', validator: 'askUserQuestionOptions' }], onViolation: 'block' }],
+  } })
+  await plugin.saveStore(doc)
+  const { handlers, tools } = makeCtx()
+  await T.waitForStartupSync()
+  const loadTool = tools.find(tool => tool.name === 'rule_context_load')
+  const agent = { id: 'obligation-args-agent', session: { id: 'obligation-args-agent', header: {}, readEvents: async () => [] } }
+  await handlers['agent/pre-step']({ agent, turn: 1, step: 1, signal: { aborted: false }, messages: [userMessage('去提问')] }, makeDecision)
+  await loadTool.execute({ categories: [] }, { agent })
+  const next = async () => ({ kind: 'allow' })
+  const bad = await handlers['tools/pre-execute']({
+    agent, name: 'ask_user_question', arguments: { questions: [{ id: 'q1', question: '范围？', options: [{ label: '选 A', description: 'A' }, { label: '选 B', description: 'B' }] }] },
+    signal: new AbortController().signal,
+  }, next)
+  assert.equal(bad.kind, 'deny')
+  assert.match(bad.reason, /兜底项/)
+  assert.match(bad.reason, /第一个选项.*推荐/)
+  const good = await handlers['tools/pre-execute']({
+    agent, name: 'ask_user_question', arguments: { questions: [{ id: 'q1', question: '范围？', options: [
+      { label: '选 A（推荐）', description: 'A' }, { label: '选 B', description: 'B' }, { label: '我再想想 / 其它', description: '暂不决定' },
+    ] }] },
+    signal: new AbortController().signal,
+  }, next)
+  assert.equal(good.kind, 'allow')
+}))
+
+test('turn-end 通用义务：多待拍板问题未调用 ask_user_question 时 steer，且同轮只一次', () => withHome(async () => {
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '多问题提问', content: '需要拍板的多个问题必须调用 ask_user_question。', guard: {
+    obligations: [{ id: 'ask-required', checkpoint: 'turn-end', trigger: { output: 'multiDecisionQuestion' }, require: [{ kind: 'tool-called', tool: 'ask_user_question', minCalls: 1 }], onViolation: 'steer', message: '多问题必须调用 ask_user_question' }],
+  } })
+  await plugin.saveStore(doc)
+  const { handlers, tools } = makeCtx()
+  await T.waitForStartupSync()
+  const loadTool = tools.find(tool => tool.name === 'rule_context_load')
+  let serial = 0
+  async function runReply(text, extra = [], options = {}) {
+    const steered = []
+    const agent = {
+      id: 'obligation-turn-agent-' + (++serial),
+      session: {
+        id: 'obligation-turn-agent-' + serial,
+        header: options.header ?? {},
+        readEvents: async () => [
+          { type: 'assistant/message', data: { turn: 1, step: extra.length ? 2 : 1, message: { role: 'assistant', content: [{ type: 'reasoning', text: '内部思考' }, { type: 'text', text }] } } },
+          ...extra,
+        ],
+      },
+      steer: message => steered.push(message),
+    }
+    await handlers['agent/pre-step']({ agent, turn: 1, step: 1, signal: { aborted: false }, messages: [userMessage('分析一下')] }, makeDecision)
+    await loadTool.execute({ categories: [] }, { agent })
+    await handlers['agent/turn-stopping']({ agent, turn: 1, signal: new AbortController().signal })
+    return { steered, agent }
+  }
+  const multi = '需要你确认两点：\n1. 发送范围按本次所选还是合并发送？\n2. 24 小时内是否允许人工重发？'
+  const first = await runReply(multi)
+  assert.equal(first.steered.length, 1)
+  assert.equal(first.steered[0].source.kind, 'rule-context')
+  assert.match(first.steered[0].content[0].text, /工具义务门禁/)
+  assert.match(first.steered[0].content[0].text, /多问题必须调用 ask_user_question/)
+  await handlers['agent/turn-stopping']({ agent: first.agent, turn: 1, signal: new AbortController().signal })
+  assert.equal(first.steered.length, 1)
+
+  assert.equal((await runReply('发送范围按本次所选还是合并发送？')).steered.length, 0)
+  assert.equal((await runReply('账号是什么？密码是多少？')).steered.length, 0)
+  assert.equal((await runReply('分析结论：当前没有批量催件入口。')).steered.length, 0)
+  const pendingList = '待确认事项：\n1. 发送范围按本次所选还是合并发送\n2. 24 小时内是否允许人工重发'
+  assert.equal((await runReply(pendingList)).steered.length, 1)
+  assert.equal((await runReply(pendingList)).steered.length, 1)
+  assert.equal((await runReply(multi, [], { header: { origin: 'subagent' } })).steered.length, 0)
+  assert.equal((await runReply(multi, [
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'ask1', name: 'ask_user_question', arguments: '{}' } },
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { toolCallId: 'ask1', isError: false } } },
+  ])).steered.length, 0)
+}))
+
+test('L0 obligations 在新消息 pre-step 自动登记；always + output-matches 的 warn 只记录不 steer', () => withHome(async () => {
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '必须给出依据', content: '最终答复须包含「依据：」。', guard: {
+    obligations: [{ id: 'require-basis', checkpoint: 'turn-end', trigger: { always: true }, require: [{ kind: 'output-matches', pattern: '依据：' }], onViolation: 'warn', message: '最终答复需给出依据' }],
+  } })
+  await plugin.saveStore(doc)
+  const { handlers, tools } = makeCtx()
+  await T.waitForStartupSync()
+  const agent = {
+    id: 'obligation-warn-agent',
+    session: { id: 'obligation-warn-agent', header: {}, readEvents: async () => [
+      { type: 'assistant/message', data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '分析结论：可以实施。' }] } } },
+    ] },
+    steer() { throw new Error('warn obligation 不应 steer') },
+  }
+  await handlers['agent/pre-step']({ agent, turn: 1, step: 1, signal: { aborted: false }, messages: [userMessage('分析一下')] }, makeDecision)
+  assert.equal(T.routeStateFor(agent).obligations.length, 1)
+  await handlers['agent/turn-stopping']({ agent, turn: 1, signal: new AbortController().signal })
+  const log = (await readFile(join(process.env.DSH_HOME, 'rules', 'guard-log.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  const warn = log.find(entry => entry.event === 'obligation-warn')
+  assert.ok(warn)
+  assert.equal(warn.ruleId, doc.rules[0].id)
+  assert.equal(warn.obligationId, 'require-basis')
+}))
+
+test('before-tool 通用义务：失败的 tool-called 不算满足；warn 不阻断', () => withHome(async () => {
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '提交前加载技能', content: '提交前加载 git-commit skill。', guard: {
+    obligations: [{ id: 'git-skill', checkpoint: 'before-tool', trigger: { tool: 'bash', argsMatch: { command: 'git commit' } }, require: [{ kind: 'tool-called', tool: 'skill', argsMatch: { name: 'git-commit' } }], onViolation: 'block' }],
+  } })
+  await plugin.saveStore(doc)
+  const { handlers, tools } = makeCtx()
+  await T.waitForStartupSync()
+  const loadTool = tools.find(tool => tool.name === 'rule_context_load')
+  const events = [
+    { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c1', name: 'skill', arguments: JSON.stringify({ name: 'git-commit' }) } },
+    { type: 'tool/result', data: { turn: 1, step: 1, message: { toolCallId: 'c1', isError: true } } },
+  ]
+  const agent = { id: 'obligation-failed-call-agent', session: { id: 'obligation-failed-call-agent', header: {}, readEvents: async () => events } }
+  await handlers['agent/pre-step']({ agent, turn: 1, step: 1, signal: { aborted: false }, messages: [userMessage('改提交')] }, makeDecision)
+  await loadTool.execute({ categories: [] }, { agent })
+  const denied = await handlers['tools/pre-execute']({
+    agent, name: 'bash', arguments: { command: 'git commit -m test' }, signal: new AbortController().signal,
+  }, allow)
+  assert.equal(denied.kind, 'deny')
+}))
+
+test('before-tool warn 义务仅记录并放行', () => withHome(async () => {
+  let doc = await plugin.readStore()
+  doc = plugin.applyAction(doc, { action: 'rule.add', level: 'L0', title: '提交前提醒技能', content: '建议先加载 git-commit skill。', guard: {
+    obligations: [{ id: 'git-skill-warn', checkpoint: 'before-tool', trigger: { tool: 'bash', argsMatch: { command: 'git commit' } }, require: [{ kind: 'tool-called', tool: 'skill', argsMatch: { name: 'git-commit' } }], onViolation: 'warn' }],
+  } })
+  await plugin.saveStore(doc)
+  const { handlers, tools } = makeCtx()
+  await T.waitForStartupSync()
+  const loadTool = tools.find(tool => tool.name === 'rule_context_load')
+  const agent = { id: 'obligation-warn-before-agent', session: { id: 'obligation-warn-before-agent', header: {}, readEvents: async () => [] } }
+  await handlers['agent/pre-step']({ agent, turn: 1, step: 1, signal: { aborted: false }, messages: [userMessage('改提交')] }, makeDecision)
+  await loadTool.execute({ categories: [] }, { agent })
+  const result = await handlers['tools/pre-execute']({
+    agent, name: 'bash', arguments: { command: 'git commit -m test' }, signal: new AbortController().signal,
+  }, allow)
+  assert.equal(result.kind, 'allow')
+  const log = (await readFile(join(process.env.DSH_HOME, 'rules', 'guard-log.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.ok(log.some(entry => entry.event === 'obligation-warn' && entry.obligationId === 'git-skill-warn'))
+}))

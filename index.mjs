@@ -21,6 +21,15 @@ const ANALYSIS_TIMEOUT_MS = 15 * 60 * 1000
 const L0_BUDGET = 12000
 const ANALYSIS_KINDS = new Set(['duplicate', 'conflict', 'redundant', 'routing', 'robustness', 'generalization', 'other'])
 const ANALYSIS_SEVERITIES = new Set(['blocker', 'major', 'minor'])
+const OBLIGATION_CHECKPOINTS = new Set(['before-tool', 'turn-end'])
+const OBLIGATION_TOOL_REQUIREMENTS = new Set(['tool-called', 'args-valid', 'output-matches'])
+const OBLIGATION_OUTPUT_DETECTORS = new Set(['multiDecisionQuestion'])
+const OBLIGATION_VALIDATORS = new Set(['askUserQuestionOptions'])
+const OBLIGATION_ACTIONS_BY_CHECKPOINT = {
+  'before-tool': new Set(['block', 'warn']),
+  'turn-end': new Set(['steer', 'warn']),
+}
+const internalRuleContextSessions = new Set()
 const GENERATED_NOTICE = '<!-- 本文件由 DSH 规则管理插件（rule-context）依据 rules/rules.json 自动生成；请勿手工编辑，改动会被下次保存覆盖。 -->'
 const LEGACY_RULE_TITLE = '原有规则（自动导入）'
 let hostContext = null
@@ -212,6 +221,7 @@ function routeStateFor(agent) {
       turn: null, routed: false, confirmed: false, needsEdit: false, needsBuild: false,
       availableSkills: [], skillReviewed: false, skillSelection: [], loadedSkills: new Set(),
       toolCallsSinceRoute: 0, routeStaleReason: null, routeStaleNotified: false,
+      obligations: [], obligationSteeredByTurn: new Map(), loadedCategoriesByScope: new Map(),
     }
     routeGuards.set(key, state)
   }
@@ -313,7 +323,7 @@ function routeRefreshReminderText(reason, availableSkills = []) {
     : `距上次路由后已连续执行 ${ROUTE_REFRESH_TOOL_CALLS} 次工具调用，任务范围可能已扩展`
   const lines = [
     '<system-reminder>',
-    `rule-context 路由复核：${why}。请重新对照当前 L0 任务分类路由判断新增范围，并在写入类工具调用前调用 rule_context_load；没有适用 L1 时用 categories: [] 记录空路由，不要沿用旧分类判断。`,
+    `rule-context 路由复核：${why}。请重新对照当前 L0 任务分类路由判断新增范围，并在写入类工具调用前调用 rule_context_load；已加载过的分类要传 force: true 才会重新返回规则正文。没有适用 L1 时用 categories: [] 记录空路由，不要沿用旧分类判断。`,
   ]
   if (availableSkills.length > 0) {
     lines.push(`同时重新逐项核对此刻可见的 ${availableSkills.length} 个 skill，命中项先调用 skill，再用 rule_context_skill_review 提交 reviewed 与 selected。`)
@@ -347,16 +357,38 @@ function guardedToolAction(exec) {
 function applyLoadedGuardRequirements(agent, doc, loadedCategoryIds) {
   const state = routeStateFor(agent)
   if (!state || !Array.isArray(doc?.rules)) return
-  const selected = new Set(loadedCategoryIds)
+  const scopeKey = typeof doc.workspacePath === 'string' && doc.workspacePath !== '' ? `project:${doc.workspacePath}` : 'global'
+  let selected = state.loadedCategoriesByScope.get(scopeKey)
+  if (!selected) {
+    selected = new Set()
+    state.loadedCategoriesByScope.set(scopeKey, selected)
+  }
+  for (const id of loadedCategoryIds) if (typeof id === 'string') selected.add(id)
   let acquired = false
+  const nextObligations = state.obligations.filter(obligation => obligation.scopeKey !== scopeKey)
   for (const rule of doc.rules) {
     const applicable = rule?.level === 'L0' || (rule?.level === 'L1' && selected.has(rule.categoryId))
-    if (!applicable || !Array.isArray(rule?.guard?.confirmBefore)) continue
-    for (const action of rule.guard.confirmBefore) {
-      if (action === 'edit' && !state.needsEdit) { state.needsEdit = true; acquired = true }
-      if (action === 'build' && !state.needsBuild) { state.needsBuild = true; acquired = true }
+    if (!applicable) continue
+    if (Array.isArray(rule?.guard?.confirmBefore)) {
+      for (const action of rule.guard.confirmBefore) {
+        if (action === 'edit' && !state.needsEdit) { state.needsEdit = true; acquired = true }
+        if (action === 'build' && !state.needsBuild) { state.needsBuild = true; acquired = true }
+      }
+    }
+    if (Array.isArray(rule?.guard?.obligations)) {
+      for (const obligation of rule.guard.obligations) {
+        nextObligations.push({
+          ...structuredClone(obligation),
+          ruleId: rule.id,
+          ruleNumber: rule.number,
+          ruleTitle: rule.title,
+          ruleLevel: rule.level,
+          scopeKey,
+        })
+      }
     }
   }
+  state.obligations = nextObligations
   if (acquired) state.confirmed = false
 }
 
@@ -409,15 +441,352 @@ function cleanOptional(value, label) {
   return value.replaceAll('\r\n', '\n').trim()
 }
 
+function normalizeObligationNames(value, label) {
+  const raw = Array.isArray(value) ? value : [value]
+  if (raw.length === 0) fail(`${label} 不能为空`)
+  const names = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim() === '') fail(`${label} 必须是非空字符串或字符串数组`)
+    if (!names.includes(item.trim())) names.push(item.trim())
+  }
+  return names
+}
+
+function normalizeObligationArgsMatch(value, label) {
+  if (value === undefined || value === null) return undefined
+  if (!isRecord(value)) fail(`${label} 必须是对象`)
+  const out = {}
+  for (const [key, pattern] of Object.entries(value)) {
+    if (key.trim() === '') fail(`${label} 的字段名不能为空`)
+    if (typeof pattern !== 'string' || pattern === '') fail(`${label}.${key} 必须是非空正则字符串`)
+    if (pattern.length > 500) fail(`${label}.${key} 正则过长（最多 500 字符）`)
+    try { new RegExp(pattern, 'i') } catch { fail(`${label}.${key} 不是有效正则表达式`) }
+    out[key] = pattern
+  }
+  if (Object.keys(out).length === 0) return undefined
+  return out
+}
+
+function normalizeObligationRegex(pattern, flags, label) {
+  if (typeof pattern !== 'string' || pattern === '') fail(`${label}.pattern 必须是非空正则字符串`)
+  if (pattern.length > 500) fail(`${label}.pattern 过长（最多 500 字符）`)
+  const rawFlags = flags === undefined || flags === null ? '' : String(flags)
+  if (!/^[imsu ]*$/.test(rawFlags)) fail(`${label}.flags 只支持 i、m、s、u`)
+  const normalizedFlags = [...new Set(rawFlags.replaceAll(' ', '').split(''))].join('')
+  try { new RegExp(pattern, normalizedFlags) } catch { fail(`${label}.pattern / flags 不是有效正则表达式`) }
+  return { pattern, flags: normalizedFlags }
+}
+
+function normalizeGuardTrigger(value, checkpoint, label) {
+  if (!isRecord(value)) fail(`${label} 必须是对象`)
+  if (checkpoint === 'before-tool') {
+    const allowed = new Set(['tool', 'argsMatch'])
+    for (const key of Object.keys(value)) if (!allowed.has(key)) fail(`${label}.${key} 不适用于 before-tool`)
+    if (value.tool === undefined) fail(`${label}.tool 是必填项`)
+    const tools = normalizeObligationNames(value.tool, `${label}.tool`)
+    const argsMatch = normalizeObligationArgsMatch(value.argsMatch, `${label}.argsMatch`)
+    return { tool: tools.length === 1 ? tools[0] : tools, ...(argsMatch ? { argsMatch } : {}) }
+  }
+  const allowed = new Set(['output', 'always'])
+  for (const key of Object.keys(value)) if (!allowed.has(key)) fail(`${label}.${key} 不适用于 turn-end`)
+  if (value.always === true) {
+    if (value.output !== undefined) fail(`${label} 不能同时设置 always 与 output`)
+    return { always: true }
+  }
+  if (typeof value.output !== 'string' || !OBLIGATION_OUTPUT_DETECTORS.has(value.output)) {
+    fail(`${label}.output 必须是已注册的 detector：${[...OBLIGATION_OUTPUT_DETECTORS].join('、')}`)
+  }
+  return { output: value.output }
+}
+
+function normalizeGuardRequirement(value, checkpoint, label) {
+  if (!isRecord(value)) fail(`${label} 必须是对象`)
+  const kind = String(value.kind ?? '')
+  if (!OBLIGATION_TOOL_REQUIREMENTS.has(kind)) fail(`${label}.kind 只支持 ${[...OBLIGATION_TOOL_REQUIREMENTS].join('、')}`)
+  if (kind === 'tool-called') {
+    const allowed = new Set(['kind', 'tool', 'argsMatch', 'minCalls', 'within'])
+    for (const key of Object.keys(value)) if (!allowed.has(key)) fail(`${label}.${key} 不适用于 tool-called`)
+    if (value.tool === undefined) fail(`${label}.tool 是必填项`)
+    const tools = normalizeObligationNames(value.tool, `${label}.tool`)
+    const argsMatch = normalizeObligationArgsMatch(value.argsMatch, `${label}.argsMatch`)
+    const minCalls = value.minCalls === undefined ? 1 : value.minCalls
+    if (!Number.isInteger(minCalls) || minCalls < 1 || minCalls > 100) fail(`${label}.minCalls 必须是 1–100 的整数`)
+    const within = value.within ?? (checkpoint === 'before-tool' ? 'before-this-call' : 'turn')
+    if (within !== 'turn' && within !== 'before-this-call') fail(`${label}.within 只支持 turn、before-this-call`)
+    if (checkpoint === 'turn-end' && within !== 'turn') fail(`${label}.within 在 turn-end 只能是 turn`)
+    return { kind, tool: tools.length === 1 ? tools[0] : tools, ...(argsMatch ? { argsMatch } : {}), minCalls, within }
+  }
+  if (kind === 'args-valid') {
+    if (checkpoint !== 'before-tool') fail(`${label}.kind 为 args-valid 时 checkpoint 必须是 before-tool`)
+    const allowed = new Set(['kind', 'validator'])
+    for (const key of Object.keys(value)) if (!allowed.has(key)) fail(`${label}.${key} 不适用于 args-valid`)
+    if (!OBLIGATION_VALIDATORS.has(value.validator)) fail(`${label}.validator 只支持 ${[...OBLIGATION_VALIDATORS].join('、')}`)
+    return { kind, validator: value.validator }
+  }
+  const allowed = new Set(['kind', 'pattern', 'flags'])
+  for (const key of Object.keys(value)) if (!allowed.has(key)) fail(`${label}.${key} 不适用于 output-matches`)
+  if (checkpoint !== 'turn-end') fail(`${label}.kind 为 output-matches 时 checkpoint 必须是 turn-end`)
+  return { kind, ...normalizeObligationRegex(value.pattern, value.flags, label) }
+}
+
+function normalizeGuardObligations(value, label = 'guard.obligations') {
+  if (value === undefined || value === null) return []
+  if (!Array.isArray(value)) fail(`${label} 必须是数组`)
+  if (value.length > 50) fail(`${label} 最多 50 项`)
+  const ids = new Set()
+  const obligations = []
+  for (const [index, item] of value.entries()) {
+    const path = `${label}[${index}]`
+    if (!isRecord(item)) fail(`${path} 必须是对象`)
+    const allowed = new Set(['id', 'description', 'checkpoint', 'trigger', 'require', 'onViolation', 'message', 'enabled'])
+    for (const key of Object.keys(item)) if (!allowed.has(key)) fail(`${path}.${key} 不是支持的字段`)
+    const checkpoint = String(item.checkpoint ?? '')
+    if (!OBLIGATION_CHECKPOINTS.has(checkpoint)) fail(`${path}.checkpoint 只支持 before-tool、turn-end`)
+    const onViolation = String(item.onViolation ?? '')
+    if (!OBLIGATION_ACTIONS_BY_CHECKPOINT[checkpoint].has(onViolation)) {
+      fail(`${path}.onViolation 在 ${checkpoint} 只支持 ${[...OBLIGATION_ACTIONS_BY_CHECKPOINT[checkpoint]].join('、')}`)
+    }
+    let id = item.id === undefined || item.id === null ? `obligation-${index + 1}` : String(item.id).trim()
+    if (id === '') fail(`${path}.id 不能为空`)
+    if (ids.has(id)) fail(`${label} 中 obligation id 不能重复：${id}`)
+    ids.add(id)
+    if (!Array.isArray(item.require) || item.require.length === 0) fail(`${path}.require 必须是非空数组`)
+    const requirements = item.require.map((entry, reqIndex) => normalizeGuardRequirement(entry, checkpoint, `${path}.require[${reqIndex}]`))
+    if (item.enabled !== undefined && typeof item.enabled !== 'boolean') fail(`${path}.enabled 必须是布尔值`)
+    const description = cleanOptional(item.description, `${path}.description`)
+    const message = cleanOptional(item.message, `${path}.message`)
+    if (message.length > 1000) fail(`${path}.message 过长（最多 1000 字）`)
+    obligations.push({
+      id,
+      checkpoint,
+      trigger: normalizeGuardTrigger(item.trigger, checkpoint, `${path}.trigger`),
+      require: requirements,
+      onViolation,
+      ...(description ? { description } : {}),
+      ...(message ? { message } : {}),
+      enabled: item.enabled !== false,
+    })
+  }
+  return obligations
+}
+
 function normalizeRuleGuard(value, label = 'guard') {
   if (value === undefined || value === null) return null
-  if (!isRecord(value) || !Array.isArray(value.confirmBefore)) fail(`${label} 必须是包含 confirmBefore 字符串数组的对象`)
+  if (!isRecord(value)) fail(`${label} 必须是对象`)
+  const allowed = new Set(['confirmBefore', 'obligations'])
+  for (const key of Object.keys(value)) if (!allowed.has(key)) fail(`${label}.${key} 不是支持的字段`)
   const confirmBefore = []
-  for (const item of value.confirmBefore) {
-    if (!RULE_GUARD_ACTIONS.has(item)) fail(`${label}.confirmBefore 只支持 edit、build`)
-    if (!confirmBefore.includes(item)) confirmBefore.push(item)
+  if (value.confirmBefore !== undefined && value.confirmBefore !== null) {
+    if (!Array.isArray(value.confirmBefore)) fail(`${label}.confirmBefore 必须是字符串数组`)
+    for (const item of value.confirmBefore) {
+      if (!RULE_GUARD_ACTIONS.has(item)) fail(`${label}.confirmBefore 只支持 edit、build`)
+      if (!confirmBefore.includes(item)) confirmBefore.push(item)
+    }
   }
-  return confirmBefore.length > 0 ? { confirmBefore } : null
+  const obligations = normalizeGuardObligations(value.obligations, `${label}.obligations`)
+  if (confirmBefore.length === 0 && obligations.length === 0) return null
+  return {
+    ...(confirmBefore.length > 0 ? { confirmBefore } : {}),
+    ...(obligations.length > 0 ? { obligations } : {}),
+  }
+}
+
+function obligationToolNames(value) {
+  return Array.isArray(value) ? value : [value]
+}
+
+function obligationArgsMatch(args, patterns) {
+  if (!patterns) return true
+  if (!isRecord(args)) return false
+  return Object.entries(patterns).every(([key, pattern]) => {
+    const value = args[key]
+    if (typeof value !== 'string') return false
+    try { return new RegExp(pattern, 'i').test(value) } catch { return false }
+  })
+}
+
+function assistantVisibleText(message) {
+  const content = message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+    .join('\n')
+}
+
+/** 文本启发式：识别最终答复中的多待拍板问题，宁可漏报，不把普通事实询问算进来。 */
+function detectMultiDecisionQuestion(value) {
+  const cleaned = String(value ?? '')
+    .replaceAll('\r\n', '\n')
+    .replace(/```[\s\S]*?```/g, '\n')
+    .replace(/~~~[\s\S]*?~~~/g, '\n')
+    .replace(/`[^`\n]*`/g, ' ')
+    .replace(/^\s{0,3}>.*$/gm, '\n')
+  if (cleaned.trim() === '') return false
+  const decisionCue = /是否|还是|要不要|选哪|选哪种|选哪个|选择|哪一种|哪一个|哪个|哪一端|哪端|二选一|三选一|方案|口径|改动端|发送范围|去重/
+  const questionSentences = cleaned.match(/[^。！？!?\n]+[？?]/g) || []
+  const choiceQuestions = questionSentences.filter(sentence => decisionCue.test(sentence))
+  const confirmHeadingCue = /^(?:#{1,6}\s*)?(?:[-*+]\s*|\d+[.、)）]\s*)?(?:待确认|请确认|需(?:要)?(?:你|您).{0,4}(?:拍板|确认|决定)|请选择|待拍板|开工前确认)/
+  const hasConfirmCue = cleaned.split('\n').some(line => {
+    const trimmed = line.trim()
+    return trimmed.length > 0 && trimmed.length <= 80 && confirmHeadingCue.test(trimmed)
+  })
+  const listItems = cleaned.split('\n')
+    .map(line => line.match(/^\s*(?:\d+[.、)）]|[-*+])\s+(.+)$/)?.[1]?.trim() ?? '')
+    .filter(Boolean)
+  const decisionItems = listItems.filter(item => decisionCue.test(item) || /[？?]\s*$/.test(item))
+  return choiceQuestions.length >= 2
+    || (hasConfirmCue && decisionItems.length >= 2)
+    || (hasConfirmCue && questionSentences.length >= 2)
+}
+
+function parseObligationToolArgs(raw) {
+  if (typeof raw !== 'string') return raw && typeof raw === 'object' ? raw : {}
+  try {
+    const parsed = JSON.parse(raw)
+    return isRecord(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+/** 从会话事件重建当前 turn 的可见文本与已完成工具调用（只计成功调用）。 */
+function buildTurnTrace(events, turn) {
+  const calls = new Map()
+  let text = ''
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.data?.turn !== turn) continue
+    if (event.type === 'tool/call') {
+      const callId = event.data.callId
+      if (typeof callId !== 'string' || callId === '') continue
+      calls.set(callId, {
+        name: String(event.data.name ?? ''),
+        arguments: parseObligationToolArgs(event.data.arguments),
+        completed: false,
+        isError: false,
+      })
+    } else if (event.type === 'tool/result') {
+      const message = event.data?.message
+      const callId = typeof message?.toolCallId === 'string'
+        ? message.toolCallId
+        : (typeof message?.source?.callId === 'string' ? message.source.callId : '')
+      const call = calls.get(callId)
+      if (call) {
+        call.completed = true
+        call.isError = message?.isError === true || event.data.error !== undefined
+      }
+    } else if (event.type === 'assistant/message') {
+      text = assistantVisibleText(event.data?.message)
+    }
+  }
+  return { text, toolCalls: [...calls.values()] }
+}
+
+/** 约定：每题除兜底项外有 2–4 个选项，首项标推荐，兜底「我再想想 / 其它」，每项有说明。 */
+function validateAskUserQuestionOptions(args) {
+  const issues = []
+  if (!isRecord(args) || !Array.isArray(args.questions) || args.questions.length === 0) {
+    return ['questions 必须是非空数组']
+  }
+  args.questions.forEach((question, index) => {
+    const prefix = `第${index + 1}题`
+    if (!isRecord(question)) {
+      issues.push(`${prefix}必须是对象`)
+      return
+    }
+    if (typeof question.question !== 'string' || question.question.trim() === '') issues.push(`${prefix}缺少题干 question`)
+    const options = Array.isArray(question.options) ? question.options : []
+    if (options.length === 0) {
+      issues.push(`${prefix}缺少 options`)
+      return
+    }
+    const fallbackIndex = options.findIndex(option => typeof option?.label === 'string' && /我再想想|其它|其他/.test(option.label))
+    if (fallbackIndex < 0) issues.push(`${prefix}缺少「我再想想 / 其它」兜底项`)
+    const regularCount = options.length - (fallbackIndex >= 0 ? 1 : 0)
+    if (regularCount < 2 || regularCount > 4) issues.push(`${prefix}除兜底项外必须有 2–4 个选项，当前 ${regularCount} 个`)
+    const firstLabel = typeof options[0]?.label === 'string' ? options[0].label : ''
+    if (!/（推荐）|\(推荐\)/.test(firstLabel)) issues.push(`${prefix}第一个选项标签必须标注「（推荐）」`)
+    options.forEach((option, optionIndex) => {
+      if (!isRecord(option) || typeof option.label !== 'string' || option.label.trim() === '') {
+        issues.push(`${prefix}第${optionIndex + 1}个选项缺少 label`)
+      }
+      if (!isRecord(option) || typeof option.description !== 'string' || option.description.trim() === '') {
+        issues.push(`${prefix}第${optionIndex + 1}个选项缺少 description`)
+      }
+    })
+  })
+  return issues
+}
+
+function obligationRequirementFailure(requirement, trace, currentArgs) {
+  if (requirement.kind === 'tool-called') {
+    const wanted = new Set(obligationToolNames(requirement.tool))
+    const matched = trace.toolCalls.filter(call => call.completed && !call.isError
+      && wanted.has(call.name)
+      && obligationArgsMatch(call.arguments, requirement.argsMatch))
+    if (matched.length >= requirement.minCalls) return null
+    const argsLabel = requirement.argsMatch ? `（参数匹配 ${JSON.stringify(requirement.argsMatch)}）` : ''
+    return `需要成功调用 ${[...wanted].join(' / ')}${argsLabel} 至少 ${requirement.minCalls} 次，当前 ${matched.length} 次`
+  }
+  if (requirement.kind === 'args-valid') {
+    if (requirement.validator === 'askUserQuestionOptions') {
+      const issues = validateAskUserQuestionOptions(currentArgs)
+      if (issues.length === 0) return null
+      return `参数不符合 ${requirement.validator}：${issues.join('；')}`
+    }
+    return `未注册的 validator：${requirement.validator}`
+  }
+  if (requirement.kind === 'output-matches') {
+    let matches = false
+    try { matches = new RegExp(requirement.pattern, requirement.flags).test(trace.text) } catch {}
+    return matches ? null : '最终答复未匹配要求的内容模式'
+  }
+  return `未知的 requirement：${String(requirement.kind)}`
+}
+
+function obligationFailureProblems(obligation, trace, currentArgs) {
+  const problems = []
+  for (const requirement of obligation.require) {
+    const problem = obligationRequirementFailure(requirement, trace, currentArgs)
+    if (problem) problems.push(problem)
+  }
+  return problems
+}
+
+function obligationTriggerMatchesBeforeTool(obligation, exec) {
+  const trigger = obligation.trigger
+  if (!trigger || trigger.always || trigger.output) return false
+  if (!obligationToolNames(trigger.tool).includes(exec?.name)) return false
+  return obligationArgsMatch(exec?.arguments, trigger.argsMatch)
+}
+
+function obligationTriggerMatchesTurnEnd(obligation, trace) {
+  const trigger = obligation.trigger
+  if (!trigger) return false
+  if (trigger.always === true) return true
+  if (trigger.output === 'multiDecisionQuestion') return detectMultiDecisionQuestion(trace.text)
+  return false
+}
+
+function obligationFailureText(obligation, problems) {
+  const base = obligation.message || obligation.description || '未满足该规则声明的工具义务'
+  return `规则「${obligation.ruleTitle ?? obligation.ruleId}」 / ${obligation.id}：${base}${problems.length > 0 ? `（${problems.join('；')}）` : ''}`
+}
+
+function obligationIsActive(obligation) {
+  return obligation?.enabled !== false
+}
+
+function isTopLevelObligationAgent(agent) {
+  if (internalRuleContextSessions.has(routeAgentKey(agent))) return false
+  const header = agent?.session?.header
+  if (!header) return false
+  return header.origin !== 'subagent' && !(Number(header.delegationDepth) > 0)
+}
+
+function obligationSteerKey(obligation) {
+  return `${obligation.scopeKey ?? ''}::${obligation.ruleId ?? ''}::${obligation.id}`
 }
 
 function findRuleIndex(doc, id) {
@@ -1155,6 +1524,7 @@ async function startClassificationSession(state, ctx) {
     const sessionId = created?.sessionId
     if (typeof sessionId !== 'string' || sessionId === '') throw new Error('创建分类会话未返回 sessionId')
     state.sessionId = sessionId
+    internalRuleContextSessions.add(sessionId)
     await writeAtomic(rulePaths().initState, JsonText(state))
     try { await ctx.sessionController.rename({ sessionId, title: '规则初始化 · 自动分级分类' }) } catch (error) {
       ctx.logger?.warn?.(`rule-context: 分类会话重命名失败：${error?.message ?? error}`)
@@ -1694,7 +2064,7 @@ function buildAnalysisPrompt(state) {
     '- 宁缺毋滥：只报告有具体原文 evidence、修复可落地且收益明确的实质问题。纯措辞偏好、假设性极端情况、无实际影响的“可能”问题，以及不必改的细节不要列为 finding；如果只有 minor 或没有实质问题，findings 传空数组并在 summary 说明已收敛。',
     '- 每条 finding 必须标注 severity：blocker（会导致错误执行、硬冲突、安全/授权边界失效，必须本轮修复）、major（会给执行带来实质歧义、重复维护或明显成本，应修复）、minor（低风险措辞/精简建议，仅记录，不进入优化稿）。severity 只能是 blocker、major、minor 之一。',
     '- 每条 finding 必须至少引用一条真实 rule id，并提供原文 evidence 和可执行的 suggestion。',
-    '- robustness 的 suggestion 应指出如何把原文改为明确、可判定的规则；如果适合加结构化执行门禁，可在优化稿中给 rule.update 提供可选的 guard: {"confirmBefore":["edit","build"]}（可用值仅 edit、build），并在 reason 中说明。不要只针对某一次事故写死规则内容。',
+    '- robustness 的 suggestion 应指出如何把原文改为明确、可判定的规则；如果适合加结构化执行门禁，可在优化稿中给 rule.update 提供可选的 guard: {"confirmBefore":["edit","build"]}（可用值仅 edit、build），并在 reason 中说明。若原规则已有 guard.obligations，必须原样保留，不要用只含 confirmBefore 的 guard 覆盖它。不要只针对某一次事故写死规则内容。',
     '- generalization 的 suggestion 要说明哪些部分是跨类型通用的、提取后原 L1 还保留什么。多个规则共用一个通用核心时，ruleIds 引用全部来源规则；不要简单把整个 L1 规则搬走。',
     '- 没有把握的内容写入 uncertainties；不要编造。',
     '',
@@ -1774,6 +2144,7 @@ async function startAnalysis(ctx, doc) {
     const sessionId = created?.sessionId
     if (typeof sessionId !== 'string' || sessionId === '') throw new Error('创建规则解析会话未返回 sessionId')
     state.sessionId = sessionId
+    internalRuleContextSessions.add(sessionId)
     await writeAnalysisState(state)
     const name = scope.kind === 'project' ? (scope.workspaceTitle || basename(scope.workspacePath)) : '全局'
     try {
@@ -2178,7 +2549,7 @@ async function requestAnalysisDraft(ctx, doc) {
     'changes 支持与设置页相同的 action：rule.update / rule.move / rule.delete / rule.add / category.add / category.update / category.delete；每条可带 reason。只能引用快照中真实存在的 id，不得编造 id。',
     '每条 change 必须带 addresses 数组，值为它实际解决的 report.findings[].id（可多个）；finding id 取 report.findings[].id，旧报告没有 id 时按顺序为 F1、F2…。每条 blocker/major finding 必须至少被一个 changes[].addresses 覆盖，或放入 unresolved: [{"findingId":"F1","reason":"具体原因"}]；minor 仅记录，无需覆盖。没有解释的遗漏会被服务端拒绝；不要伪造已解决。',
     ...(persisting.length > 0 ? [`本报告中的 ${persisting.join('、')} 是上一轮已应用后仍存在的 blocker/major 问题（priorFindingIds 非空）。请针对这些残留问题重新设计最小修复，不能重复上一轮无效的同义改写，并同时覆盖本轮新增的 blocker/major finding。`] : []),
-    '对于 robustness finding：在不改变原意的前提下，只改模糊条件、例外边界、确认/停止条件相关的句子；如适合，可同时给 rule.update/rule.add 增加 guard: {"confirmBefore":["edit","build"]} 来表达执行门禁。不要针对某个局部事故硬编码规则，保持通用可复用。',
+    '对于 robustness finding：在不改变原意的前提下，只改模糊条件、例外边界、确认/停止条件相关的句子；如适合，可同时给 rule.update/rule.add 增加 guard: {"confirmBefore":["edit","build"]} 来表达执行门禁。若原规则已有 guard.obligations，必须原样保留，不要用只含 confirmBefore 的 guard 覆盖它。不要针对某个局部事故硬编码规则，保持通用可复用。',
     '对于 generalization finding：仅当提炼明显减少重复且不会丢失业务细节时才处理；单条 L1 整条都是通用规则时用 rule.move（level:"L0"）提升，从多条 L1 提炼共用规则时用 rule.add（level:"L0"）并最小化精简来源 L1 的已提取表述（原分类专属部分必须保留）。避免把通用提炼做成新一轮扩写。',
     '没有可安全应用的改动时请不要调用该工具，只用文字说明。',
   ].join('\n')
@@ -2840,6 +3211,14 @@ export function apply(ctx) {
           if (continuation) await recordGuardEvent(agent, 'continuation-reuse', {})
         }
         if (!continuation) extraMessages.push(routeReminderMessage(state?.availableSkills ?? []))
+        if (!continuation && state) {
+          try {
+            const doc = await readStore()
+            applyLoadedGuardRequirements(agent, doc, [])
+          } catch (error) {
+            ctx.logger?.warn?.(`rule-context: 登记 L0 工具义务门禁失败：${error?.message ?? error}`)
+          }
+        }
       }
       const refreshState = routeStateFor(agent)
       if (refreshState?.turn !== null && refreshState?.routeStaleReason && !refreshState.routeStaleNotified) {
@@ -2873,44 +3252,78 @@ export function apply(ctx) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     const guarded = guardedToolAction(exec)
     const state = exec?.agent === undefined ? null : routeGuards.get(routeAgentKey(exec.agent))
-    if (!state || state.turn === null || !guarded) return next()
+    if (!state || state.turn === null) return next()
+    if (internalRuleContextSessions.has(routeAgentKey(exec.agent))) return next()
+    const beforeObligations = Array.isArray(state.obligations)
+      ? state.obligations.filter(obligation => obligationIsActive(obligation)
+        && obligation.checkpoint === 'before-tool'
+        && obligationTriggerMatchesBeforeTool(obligation, exec))
+      : []
+    if (!guarded && beforeObligations.length === 0) return next()
     const blockers = []
-    if (!state.routed) {
-      const staleReason = state.routeStaleReason === 'skill-loaded'
-        ? '刚刚成功加载了新的 skill，任务范围可能已扩展'
-        : state.routeStaleReason === 'periodic'
-          ? `距上一次路由后已连续执行 ${ROUTE_REFRESH_TOOL_CALLS} 次工具调用，任务范围可能已扩展`
-          : '收到新用户消息后还没有调用 rule_context_load'
-      blockers.push({
-        gate: 'route',
-        message: `rule-context 路由门禁：${staleReason}。请重新对照当前 L0 任务分类路由判断新增范围并调用 rule_context_load；如果确实没有适用 L1，请用 categories: [] 记录空路由。完成前不允许修改文件、修改规则或执行构建/测试命令。`,
-      })
+    if (guarded) {
+      if (!state.routed) {
+        const staleReason = state.routeStaleReason === 'skill-loaded'
+          ? '刚刚成功加载了新的 skill，任务范围可能已扩展'
+          : state.routeStaleReason === 'periodic'
+            ? `距上一次路由后已连续执行 ${ROUTE_REFRESH_TOOL_CALLS} 次工具调用，任务范围可能已扩展`
+            : '收到新用户消息后还没有调用 rule_context_load'
+        blockers.push({
+          gate: 'route',
+          message: `rule-context 路由门禁：${staleReason}。请重新对照当前 L0 任务分类路由判断新增范围并调用 rule_context_load；如果确实没有适用 L1，请用 categories: [] 记录空路由。完成前不允许修改文件、修改规则或执行构建/测试命令。`,
+        })
+      }
+      if (state.availableSkills.length > 0 && !state.skillReviewed) {
+        blockers.push({
+          gate: 'skill-review',
+          message: 'rule-context skill 核验门禁：本轮尚未逐项核对当前会话可见的 skill 目录。请逐项判断所有可见 skill，命中项先调用 skill 加载，再调用 rule_context_skill_review 提交 reviewed（覆盖全部可见 skill 名称）与 selected（已加载的命中项，可为空）。完成前不允许写入或构建。',
+        })
+      }
+      const needsEdit = guarded === 'edit' && state.needsEdit
+      const needsBuild = guarded === 'build' && state.needsBuild
+      if ((needsEdit || needsBuild) && !state.confirmed) {
+        blockers.push({
+          gate: 'rule-guard',
+          message: 'rule-context 规则门禁：已加载的规则要求在执行此类操作前取得用户确认。请先向用户展示方案并用 ask_user_question 等待用户选择；在得到回答前不要修改代码或执行构建/测试。',
+        })
+      }
     }
-    if (state.availableSkills.length > 0 && !state.skillReviewed) {
-      blockers.push({
-        gate: 'skill-review',
-        message: 'rule-context skill 核验门禁：本轮尚未逐项核对当前会话可见的 skill 目录。请逐项判断所有可见 skill，命中项先调用 skill 加载，再调用 rule_context_skill_review 提交 reviewed（覆盖全部可见 skill 名称）与 selected（已加载的命中项，可为空）。完成前不允许写入或构建。',
-      })
-    }
-    const needsEdit = guarded === 'edit' && state.needsEdit
-    const needsBuild = guarded === 'build' && state.needsBuild
-    if ((needsEdit || needsBuild) && !state.confirmed) {
-      blockers.push({
-        gate: 'rule-guard',
-        message: 'rule-context 规则门禁：已加载的规则要求在执行此类操作前取得用户确认。请先向用户展示方案并用 ask_user_question 等待用户选择；在得到回答前不要修改代码或执行构建/测试。',
-      })
+    if (beforeObligations.length > 0) {
+      let trace = null
+      try {
+        const events = await exec.agent.session?.readEvents?.()
+        if (Array.isArray(events)) trace = buildTurnTrace(events, state.turn)
+      } catch (error) {
+        ctx.logger?.warn?.(`rule-context: 读取会话用于工具义务门禁失败：${error?.message ?? error}`)
+      }
+      if (trace) {
+        for (const obligation of beforeObligations) {
+          const problems = obligationFailureProblems(obligation, trace, exec.arguments)
+          if (problems.length === 0) continue
+          const message = `rule-context 工具义务门禁：${obligationFailureText(obligation, problems)}`
+          if (obligation.onViolation === 'block') {
+            blockers.push({ gate: 'obligation', message, obligationIds: [obligationSteerKey(obligation)] })
+          } else {
+            await recordGuardEvent(exec.agent, 'obligation-warn', {
+              tool: exec.name, ruleId: obligation.ruleId, obligationId: obligation.id, problems,
+            })
+          }
+        }
+      }
     }
     if (blockers.length > 0) {
       const gates = blockers.map(blocker => blocker.gate)
+      const obligations = [...new Set(blockers.flatMap(blocker => blocker.obligationIds ?? []))]
       await recordGuardEvent(exec.agent, 'guard-block', {
         tool: exec.name,
         action: guarded,
         gate: gates.length === 1 ? gates[0] : gates.join(','),
         gates,
+        ...(obligations.length > 0 ? { obligations } : {}),
       })
       return {
         kind: 'deny',
-        reason: 'rule-context 写入前校验未完成，请一次性补齐以下项目：\n' + blockers.map(blocker => '- ' + blocker.message).join('\n'),
+        reason: ['rule-context 写入前校验未完成，请一次性补齐以下项目：', ...blockers.map(blocker => '- ' + blocker.message)].join(String.fromCharCode(10)),
       }
     }
     return next()
@@ -2954,6 +3367,83 @@ export function apply(ctx) {
     }
     return next()
   })
+  ctx.on('agent/turn-stopping', async ({ agent, turn }) => {
+    const state = agent === undefined ? null : routeGuards.get(routeAgentKey(agent))
+    if (!state || state.turn === null || !isTopLevelObligationAgent(agent)) return
+    const turnObligations = Array.isArray(state.obligations)
+      ? state.obligations.filter(obligation => obligationIsActive(obligation) && obligation.checkpoint === 'turn-end')
+      : []
+    if (turnObligations.length === 0) return
+    let trace = null
+    try {
+      const events = await agent.session?.readEvents?.()
+      if (Array.isArray(events)) trace = buildTurnTrace(events, turn)
+    } catch (error) {
+      ctx.logger?.warn?.(`rule-context: 读取会话用于答复义务门禁失败：${error?.message ?? error}`)
+      return
+    }
+    if (!trace) return
+    const failed = []
+    for (const obligation of turnObligations) {
+      if (!obligationTriggerMatchesTurnEnd(obligation, trace)) continue
+      const problems = obligationFailureProblems(obligation, trace)
+      if (problems.length === 0) continue
+      failed.push({ obligation, problems })
+    }
+    if (failed.length === 0) return
+    let steered = state.obligationSteeredByTurn.get(turn)
+    if (!steered) {
+      steered = new Set()
+      state.obligationSteeredByTurn.set(turn, steered)
+    }
+    const steerable = []
+    for (const entry of failed) {
+      const { obligation, problems } = entry
+      if (obligation.onViolation === 'warn') {
+        await recordGuardEvent(agent, 'obligation-warn', {
+          turn, checkpoint: 'turn-end', ruleId: obligation.ruleId, obligationId: obligation.id, problems,
+        })
+        continue
+      }
+      const key = obligationSteerKey(obligation)
+      if (steered.has(key)) {
+        await recordGuardEvent(agent, 'obligation-steer-skipped', {
+          turn, checkpoint: 'turn-end', ruleId: obligation.ruleId, obligationId: obligation.id, reason: 'already-steered-this-turn',
+        })
+        continue
+      }
+      steerable.push({ ...entry, key })
+    }
+    if (steerable.length === 0) return
+    if (typeof agent.steer !== 'function') {
+      await recordGuardEvent(agent, 'obligation-steer-skipped', {
+        turn, checkpoint: 'turn-end', reason: 'agent-steer-unavailable',
+        obligations: steerable.map(entry => entry.key),
+      })
+      return
+    }
+    const details = steerable.map(({ obligation, problems }) => '- ' + obligationFailureText(obligation, problems)).join(String.fromCharCode(10))
+    const text = [
+      '<system-reminder>',
+      'rule-context 工具义务门禁：本轮最终答复已经结束，但以下规则义务未满足：',
+      details,
+      '请立即纠正：按规则要求调用相应工具后重新给出最终答复；不要只在正文重复说明，也不要继续无关的工具调用。若义务涉及向用户提问，请一次调用工具提出全部问题并给出选项。',
+      '</system-reminder>',
+    ].join(String.fromCharCode(10))
+    agent.steer({
+      id: randomUUID(),
+      role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'rule-context', form: 'snapshot', sections: [{ name: 'rule-context 工具义务门禁', text }] },
+    })
+    for (const entry of steerable) steered.add(entry.key)
+    await recordGuardEvent(agent, 'obligation-steered', {
+      turn,
+      checkpoint: 'turn-end',
+      obligations: steerable.map(entry => entry.key),
+      problems: steerable.map(entry => ({ obligationId: entry.obligation.id, ruleId: entry.obligation.ruleId, problems: entry.problems })),
+    })
+  })
   startupSync = syncAgentsAfterStart(ctx)
 }
 
@@ -2994,6 +3484,10 @@ export const __testing = {
   waitForStartupSync() { return startupSync },
   routeStateFor,
   isBuildOrTestCommand,
+  normalizeRuleGuard,
+  detectMultiDecisionQuestion,
+  validateAskUserQuestionOptions,
+  buildTurnTrace,
   ROUTE_REFRESH_TOOL_CALLS,
   withScope(scope, fn) { return scopeStorage.run(scope, fn) },
   currentScope,

@@ -93,3 +93,13 @@ test('解析弹窗显示严重度与收敛提示，converged 报告不再提供�
   assert.match(source, /!stale && !converged/)
   assert.match(source, /ANALYSIS_SEVERITY_LABELS\[finding\.severity\] \|\| "未分级"/)
 })
+
+test('规则编辑器支持高级工具门禁 obligations 并保留 confirmBefore', async () => {
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
+  assert.match(source, /高级工具门禁（JSON 数组，可选）/)
+  assert.match(source, /const \[obligationsText, setObligationsText\] = useState/)
+  assert.match(source, /高级工具门禁必须是 JSON 数组/)
+  assert.match(source, /\.\.\.\(obligations\.length > 0 \? \{ obligations \} : \{\}\)/)
+  assert.match(source, /工具义务门禁 " \+ change\.guard\.obligations\.length/)
+  assert.match(source, /rule\.guard\?\.obligations\?\.length/)
+})
