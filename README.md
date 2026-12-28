@@ -42,7 +42,7 @@
 dsh plugin --profile <profile> add dsh-rule-context
 ```
 
-要求 DSH 运行时版本为 `>=0.2.3-alpha.4`（见 `package.json` 的 `engines.dsh`）；已在 DSH 0.2.3-alpha.4 与 0.3.0-rc.2 上验证，更高版本未逐一验证。
+要求 DSH 运行时版本为 `>=0.2.3-alpha.4`（见 `package.json` 的 `engines.dsh`）；已在 DSH 0.2.3-alpha.4、0.3.0-rc.2、0.3.0-rc.3、0.3.0-rc.4、0.3.0-rc.5 上验证。0.4.0 系列验证发现项目级工作区枚举缺陷，暂未列入 `dsh.compatibility.dshReleases` 的兼容版本。
 
 ## 首次初始化
 

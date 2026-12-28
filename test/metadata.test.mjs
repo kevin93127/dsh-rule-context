@@ -12,6 +12,10 @@ test('插件管理元数据：中英文显示名、locale exports 与 icon 声�
   assert.equal(pkg.dsh.compatibility.dsh, '>=0.2.3-alpha.4')
   assert.equal(pkg.dsh.compatibility.dshReleases['0.2.3-alpha.4'], 'compatible')
   assert.equal(pkg.dsh.compatibility.dshReleases['0.3.0-rc.2'], 'compatible')
+  for (const version of ['0.3.0-rc.3', '0.3.0-rc.4', '0.3.0-rc.5']) {
+    assert.equal(pkg.dsh.compatibility.dshReleases[version], 'compatible')
+  }
+  assert.equal(pkg.dsh.compatibility.dshReleases['0.4.0-rc.1'], undefined)
 
   const zh = JSON.parse(await readFile(new URL('../locale/zh.json', import.meta.url), 'utf8'))
   const en = JSON.parse(await readFile(new URL('../locale/en.json', import.meta.url), 'utf8'))
